@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        php: ['8.1', '8.3', '8.4']
+    steps:
+      - uses: actions/checkout@v4
+      # The contract and spec live in sibling repos; check them out so the
+      # routes/errors/vector conformance tests run instead of skipping.
+      - uses: actions/checkout@v4
+        with:
+          repository: LumoAuth/sdk-contract
+          path: ../sdk-contract
+        continue-on-error: true
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: ${{ matrix.php }}
+          extensions: sodium, mbstring, json
+      - run: composer install --no-interaction --no-progress --prefer-dist
+      - run: composer validate-packages
+      - run: vendor/bin/phpunit
+        env:
+          LUMO_SDK_CONTRACT: ${{ github.workspace }}/../sdk-contract
+      - name: Routes.php is generated from the contract
+        if: hashFiles('../sdk-contract/routes.json') != ''
+        run: |
+          python3 ../sdk-contract/scripts/gen-php-routes.py /tmp/Routes.php
+          diff -u packages/lumoauth/src/Routes.php /tmp/Routes.php
