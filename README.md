@@ -37,6 +37,7 @@ byte for byte.
   - [Just-in-time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
   - [Tokens for MCP servers](#tokens-for-mcp-servers)
+  - [Per-tool checks for MCP servers](#per-tool-checks-for-mcp-servers)
   - [AAuth: signed agent requests](#aauth-signed-agent-requests)
   - [Calls that the SDK does not wrap](#calls-that-the-sdk-does-not-wrap)
 - [Errors](#errors)
@@ -610,15 +611,79 @@ $token = $agent->mcp->getToken('https://mcp.example.com/mcp');
 $token = $agent->mcp->getToken('https://mcp.example.com/mcp', subjectToken: $someOtherToken);
 ```
 
-The server ID is the MCP server's https URL. That URL is its RFC 8707 resource
-identifier. The method sends it as `resource`, and LumoAuth puts it in the token's `aud`.
-The MCP server can then check that the token was issued for it. The method also sends the
-URL as `audience`, which LumoAuth ignores.
+The server ID is the MCP server's https URL: the Resource URI that is registered for the
+server in LumoAuth. That URL is its RFC 8707 resource identifier. The method sends it as
+`resource`, and LumoAuth puts it in the token's `aud`. The MCP server can then check that
+the token was issued for it. The method also sends the URL as `audience`, which LumoAuth
+ignores.
+
+The token names exactly one MCP server, and it works only at that server. LumoAuth's own
+API rejects it. When the MCP server requires DPoP, use a DPoP-bound exchange instead.
+`getToken()` does not send a DPoP proof.
 
 The method checks the server ID before it sends anything. When the ID is not an absolute
 `http` or `https` URL, or when it has a fragment, the method throws
 `LumoAuthValidationError`. An ID such as `urn:mcp:financial-data` fails this check.
 LumoAuth accepts `http` only for localhost and private hosts.
+
+### Per-tool checks for MCP servers
+
+LumoAuth can decide which tools a caller may run on a registered MCP server. There are
+two ways to ask.
+
+**From the MCP server.** The MCP server first verifies the caller's token. It then asks
+LumoAuth with its own client credentials token, which needs the scope `mcp:authorize`.
+The server's client must also be listed in the MCP server's `tool_authorizer_client_ids`.
+Never forward the caller's token to LumoAuth. The MCP specification (revision 2026-07-28)
+forbids token passthrough.
+
+```php
+$base = new LumoAuth(orgId: 'acme-corp');
+$own = $base->auth->clientCredentials(getenv('MCP_CLIENT_ID'), getenv('MCP_CLIENT_SECRET'), ['mcp:authorize']);
+$lumo = new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => $own['access_token']);
+
+// $claims holds the caller's verified MCP token.
+$isAgent = str_starts_with($claims['sub'], 'agent_');
+$decision = $lumo->mcp->authorizeTool(
+    serverId: 'mcp_0123456789abcdef01234567',
+    subjectType: $isAgent ? 'agent' : 'user',
+    subjectId: $claims['sub'],
+    tool: 'search_invoices',
+);
+if (!$decision->allowed) {
+    // refuse the tool call
+}
+```
+
+`$serverId` is the ID of the registered MCP server (`mcp_…`), not its Resource URI. For a
+user, the subject ID is the user ID: the `sub` of the MCP token. For an agent, pass the
+`sub` as it is (`agent_agt_…`) or the agent ID (`agt_…`). The result is a
+`McpToolDecision` with `allowed`, `subjectType`, `subjectId`, `resourceType` (`mcp_tool`)
+and `resourceId` (`<serverId>/<tool>`).
+
+**From the agent itself.** An agent can ask about its own access with its own credential:
+
+```php
+$decision = $agent->agents->authorizeMcpTool(serverId: 'mcp_0123456789abcdef01234567', tool: 'search_invoices');
+if ($decision->allowed) {
+    // call the tool
+}
+```
+
+The result is an `AgentMcpToolDecision` with `allowed`, `agentId`, `resourceType` and
+`resourceId`. An unknown or inactive server throws `LumoAuthNotFoundError` with the code
+`unknown_server`.
+
+**A deny is a result.** When LumoAuth answers 403 with `"allowed": false`, both methods
+return the decision with `allowed` set to `false`. They do not throw. Other errors throw
+as usual. `mcp->authorizeTool()` throws `LumoAuthPermissionDeniedError` when the token
+lacks `mcp:authorize` (`insufficient_scope`). It throws the same error when the MCP
+server does not list the client in `tool_authorizer_client_ids` (`forbidden`).
+
+Both methods check their input before they send anything. The subject type must be `user`
+or `agent`. The IDs and the tool name must not be empty. The server ID and the tool name
+must not contain `/`, `:`, `#` or `*`. A tool name has at most 80 characters. Bad input
+throws `LumoAuthValidationError`.
 
 ### AAuth: signed agent requests
 
@@ -777,6 +842,7 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `me()` | Identity, capabilities and workspace | agent credential or user token (`authz:read` for capabilities) |
 | `info()`, `capabilities()`, `budget()` | Userinfo, capability names, budget policy | agent credential |
 | `register($name, $clientId, $description, $capabilities, $jwksUri)` | Registers an agent | user token with `admin:agents:write` |
+| `authorizeMcpTool($serverId, $tool)` | The agent's decision for one MCP tool, as `AgentMcpToolDecision` | agent credential |
 
 **`$lumo->approvals`** (org, agent credential)
 
@@ -812,8 +878,12 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 `exchange()`, `revoke()`, and the static `parseActorChain()` and `subject()`.
 `Delegation::MAX_DELEGATION_DEPTH` is 3.
 
-**`$lumo->mcp`**: `getToken($serverId, $subjectToken = null)`. `$serverId` is the MCP
-server's https URL.
+**`$lumo->mcp`**
+
+| Method | What it does | Needs |
+|---|---|---|
+| `getToken($serverId, $subjectToken = null)` | A token for one MCP server. `$serverId` is the server's https URL | any token |
+| `authorizeTool($serverId, $subjectType, $subjectId, $tool)` | The decision for one tool, as `McpToolDecision`. `$serverId` is the `mcp_…` ID | the MCP server's own token with `mcp:authorize` |
 
 **`LumoAuth`**: `http()`, `api()`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
 
@@ -834,6 +904,8 @@ server's https URL.
 | `LumoAuthApprovalNotDeliveredError` with `reason` `email_fallback_sent` | The person has no enrolled device, so LumoAuth sent an email notice instead of a push prompt | Ask the person to enroll the LumoAuth app |
 | `LumoAuthApprovalNotDeliveredError` with `reason` `no_enrolled_device` | No enrolled device, and the email notice failed | Ask the person to enroll the LumoAuth app |
 | `LumoAuthValidationError` from `mcp->getToken()` | The server ID is not an https URL, for example `urn:mcp:…` | Pass the MCP server's URL, such as `https://mcp.example.com/mcp` |
+| `LumoAuthPermissionDeniedError` (`insufficient_scope` or `forbidden`) from `mcp->authorizeTool()` | The token lacks `mcp:authorize`, or its client is not in the server's `tool_authorizer_client_ids` | Request `mcp:authorize` with the MCP server's own client, and add the client as a tool authorizer |
+| `LumoAuthNotFoundError` (`unknown_server`) from `agents->authorizeMcpTool()` | The ID is not an active registered MCP server | Pass the `mcp_…` ID, not the Resource URI |
 | `LumoAuthRateLimitError` | Too many requests | Wait `retryAfter` seconds and retry |
 | `LumoAuthConfigError: orgId is required` | The call runs inside an organization | Pass `orgId` or set `LUMOAUTH_ORG_ID` |
 | `LumoAuthConfigError: AAuth signing needs ext-sodium` | `ext-sodium` is missing | Install or enable `ext-sodium` |
