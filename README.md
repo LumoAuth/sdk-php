@@ -428,6 +428,9 @@ and `requestPath` describe the request that LumoAuth received.
 $me     = $agent->agents->me();             // ['identity' => […], 'capabilities' => […], 'workspace' => […]]
 $caps   = $agent->agents->capabilities();   // capability names from userinfo
 $budget = $agent->agents->budget();         // the budget policy, or [] when none is set
+// LumoAuth does not see your model calls: report their tokens and cost so that
+// token and cost limits apply. $report['budget']['exhausted'] means the next call gets 429.
+$report = $agent->agents->reportUsage(tokens: 1530, costUsd: 0.0042);
 $info   = $agent->agents->info();           // the full userinfo response
 ```
 
