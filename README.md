@@ -99,7 +99,7 @@ $tokens = (new LumoAuth(orgId: 'acme-corp'))->auth->clientCredentials(
 
 $agent = new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => $tokens['access_token']);
 
-$decision = $agent->agents->ask('send_email', ['to' => 'cfo@acme.com']);
+$decision = $agent->agents->ask('email:send', ['to' => 'cfo@acme.com']);
 if ($decision['allowed'] ?? false) {
     // send the email
 }
@@ -411,10 +411,10 @@ An agent API key (`agk_…`) does not expire in this way. Return it from the pro
 `isAllowed()` returns only the `bool`.
 
 ```php
-$decision = $agent->agents->ask('send_email', ['to' => 'cfo@acme.com']);
-// ['allowed' => true, 'action' => 'send_email', 'reason' => '…', 'decided_by' => 'capability', 'audit_id' => '…']
+$decision = $agent->agents->ask('email:send', ['to' => 'cfo@acme.com']);
+// ['allowed' => true, 'action' => 'email:send', 'reason' => '…', 'decided_by' => 'capability', 'audit_id' => '…']
 
-if (!$agent->agents->isAllowed('delete_record')) {
+if (!$agent->agents->isAllowed('records:delete')) {
     return;
 }
 ```
@@ -444,7 +444,7 @@ $created = $admin->agents->register(
     name: 'Invoice assistant',
     clientId: 'client_…',
     description: 'Drafts and sends invoices',
-    capabilities: ['invoices.read', 'invoices.send'],
+    capabilities: ['invoices:read', 'invoices:send'],
 );
 ```
 
@@ -561,7 +561,7 @@ use LumoAuth\Resource\Delegation;
 $delegated = $lumo->delegation->exchange(
     subjectToken: $userAccessToken,
     actorToken: $agentAccessToken,
-    scopes: ['read:documents'],
+    scopes: ['documents:read'],
     resource: 'https://api.example.com',   // becomes the token's aud
 );
 
