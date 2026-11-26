@@ -1,13 +1,18 @@
 # lumoauth/laravel
 
-The LumoAuth package for Laravel 10, 11 and 12. It adds three things:
+The LumoAuth package for Laravel 11 and 12. It adds four things:
 
 - A service provider that registers `LumoAuth\LumoAuth` as a singleton.
 - The `LumoAuth` facade.
 - The `lumoauth.permission` route middleware.
+- The `lumoauth.poppy` route middleware, which verifies the requests that personal agents
+  send to your API.
 
 The package builds on the core SDK, [`lumoauth/lumoauth`](../lumoauth/README.md). That
 package documents the namespaces, credentials, scopes and errors.
+
+Laravel 11 and 12 need PHP 8.2 or later. The package does not support Laravel 10:
+Composer refuses to install Laravel 10 because of its security advisories.
 
 ## Install
 
@@ -15,6 +20,9 @@ package documents the namespaces, credentials, scopes and errors.
 composer require lumoauth/laravel
 php artisan vendor:publish --tag=lumoauth-config   # optional; the environment variables work without it
 ```
+
+The first command installs the latest version.
+[Packagist](https://packagist.org/packages/lumoauth/laravel) lists the versions.
 
 Package discovery registers the service provider and the facade alias.
 
@@ -29,9 +37,35 @@ LUMOAUTH_API_KEY=lmk_…
 | Key in `config/lumoauth.php` | Environment variable | Default |
 |---|---|---|
 | `url` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` (EU: `https://eu.app.lumoauth.dev`) |
-| `org_id` | `LUMOAUTH_ORG_ID` | none |
+| `org_id` | `LUMOAUTH_ORG_ID` | none; not needed with `custom_domain` |
+| `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | none; the organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | none; sent as `X-API-Key` |
 | `user_subject_attribute` | `LUMOAUTH_USER_SUBJECT_ATTRIBUTE` | `lumoauth_sub`; the user model attribute that holds the LumoAuth user ID |
+| `client_id` | `LUMOAUTH_CLIENT_ID` | none; the client ID of a confidential application whose allowed scopes include `poppy:verify` |
+| `client_secret` | `LUMOAUTH_CLIENT_SECRET` | none; the client secret of that application |
+| `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | none; the address that personal agents call, such as `https://shop.example.com`. The `lumoauth.poppy` middleware needs it. |
+
+## Use a custom domain
+
+An organization can serve LumoAuth on its own domain, for example
+`https://auth.acme.com`. Set the domain instead of `LUMOAUTH_URL` and `LUMOAUTH_ORG_ID`:
+
+```dotenv
+LUMOAUTH_CUSTOM_DOMAIN=auth.acme.com
+LUMOAUTH_API_KEY=lmk_…
+```
+
+With a custom domain:
+
+- The client sends every request to the domain, and `url` is not used.
+- The organization ID is not needed, and no path has an `/orgs/...` segment.
+- The issuer of OAuth and OpenID Connect is the bare domain, `https://auth.acme.com`.
+  `$lumo->issuer()` returns it.
+- The `lumoauth.permission` and `lumoauth.poppy` middleware call the domain too.
+
+A value with a path, a query, a fragment or credentials throws `LumoAuthConfigError`
+when Laravel creates the client. If you published `config/lumoauth.php` before this
+option existed, the package still reads `LUMOAUTH_CUSTOM_DOMAIN`.
 
 ## Use the client
 
@@ -110,6 +144,113 @@ use LumoAuth\Laravel\Http\Middleware\RequirePermission;
 
 RequirePermission::resolveSubjectUsing(fn ($user) => $user->identities()->where('provider', 'lumoauth')->value('subject'));
 ```
+
+## Verify requests from personal agents
+
+A personal agent is an AI assistant that acts for one person, and it sends a
+`Poppy-Session` header to your API, as the Personal Agent Protocol defines. The
+`lumoauth.poppy` middleware asks LumoAuth to verify that header before the route runs. The
+route then gets the personal agent, the user, the Session and the account of the request.
+
+The package authenticates these calls as one of your organization's confidential
+applications. The application needs the `poppy:verify` scope among its allowed scopes.
+Set its credentials and the public origin of your API:
+
+```dotenv
+LUMOAUTH_ORG_ID=acme-corp
+LUMOAUTH_CLIENT_ID=client_…
+LUMOAUTH_CLIENT_SECRET=…
+LUMOAUTH_POPPY_PUBLIC_ORIGIN=https://shop.example.com
+```
+
+If you published `config/lumoauth.php` before this feature, the package still reads these
+variables. Publish the file again to see the new keys.
+
+```php
+<?php
+// routes/api.php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use LumoAuth\Laravel\Http\Middleware\RequirePoppySession;
+
+// A signed-out operation: every verified personal agent may call it.
+Route::get('/catalog', function (Request $request) {
+    $who = RequirePoppySession::verification($request);
+
+    return [
+        'products' => ['stormline-shell-m', 'trail-socks-3'],
+        'session' => $who->session->id,           // store a cart under this ID
+        'signed_in' => $who->signedIn,
+    ];
+})->middleware('lumoauth.poppy');
+
+// An account operation: the access token must carry the scope.
+Route::get('/orders', function (Request $request) {
+    $who = RequirePoppySession::verification($request);
+
+    return ['account' => $who->account->sub, 'agent' => $who->clientId];
+})->middleware('lumoauth.poppy:orders:read');
+```
+
+**Parameters.** Every middleware parameter is a scope that the operation needs. Two
+parameters have another meaning: `resource=<identifier>` and `allow_replay`. Separate
+parameters with commas. `RequirePoppySession::using()` builds the same string from named
+arguments:
+
+```php
+Route::post('/orders/{id}/return', ReturnOrder::class)
+    ->middleware('lumoauth.poppy:orders:read,orders:write');
+
+Route::post('/mcp', McpEndpoint::class)->middleware(RequirePoppySession::using(
+    requiredScope: 'orders:write',
+    resource: 'https://mcp.shop.example.com/mcp',   // only tokens that were issued for this service
+    allowReplay: true,                              // accept a Session header that was verified before
+));
+```
+
+| Situation | What happens |
+|---|---|
+| LumoAuth verifies the request | The route runs. `RequirePoppySession::verification($request)` returns the `PoppyVerification`. The result is also in the request attribute `lumoauth.poppy`. |
+| LumoAuth rejects the request | The route does not run. The personal agent gets the response that LumoAuth gave: its status, every header and its body. |
+| The SDK throws an error | The route does not run, and nothing is relayed. Laravel answers 500. This happens when LumoAuth cannot be reached, and when it rejects your own application with 401, 403, 404 or 429. |
+| `poppy.public_origin` is missing or malformed | The middleware throws `LumoAuthConfigError` when Laravel creates it, and Laravel answers 500 |
+
+- **The public origin comes from configuration.** The middleware builds the URL from
+  `poppy.public_origin` and the path of the request as the client sent it
+  (`getRequestUri()`). It never uses the `Host` header or the `X-Forwarded-*` headers. The
+  path includes every route prefix.
+- **Only the protocol's headers are sent to LumoAuth:** `Poppy-Session`, `Poppy-Version`,
+  `Poppy-Extensions`, `Authorization` and `DPoP`. The middleware never reads the request
+  body.
+- **One verification for each request.** A Session header is good for one verification.
+  Pass the `PoppyVerification` on to your own services.
+
+To verify a request yourself, call the core SDK and relay a rejection with
+`PoppyRefusalResponse`:
+
+```php
+use LumoAuth\Laravel\Http\PoppyRefusalResponse;
+use LumoAuth\LumoAuth;
+
+Route::post('/orders/{id}/return', function (Request $request, LumoAuth $lumo, string $id) {
+    $who = $lumo->poppy->guard(config('lumoauth.poppy.public_origin'))->verify(
+        $request->getRealMethod(),
+        $request->getRequestUri(),
+        $request->headers->all(),
+        requiredScope: 'orders:write',
+    );
+    if (!$who->active) {
+        return PoppyRefusalResponse::from($who);
+    }
+    // …
+});
+```
+
+The core SDK also looks up and ends Sessions: `$lumo->poppy->getSessionStatus()` and
+`$lumo->poppy->endSession()`. See the
+[full guide](../../README.md#verify-requests-from-personal-agents) and the LumoAuth
+documentation: [Session verification](https://docs.lumoauth.dev/agents/personal-agent-protocol-verify).
 
 ## Upgrading from 1.0.x
 

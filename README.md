@@ -11,8 +11,8 @@ This repository holds three Composer packages:
 | Package | Composer name | What it gives you |
 |---|---|---|
 | [`packages/lumoauth`](packages/lumoauth) | `lumoauth/lumoauth` | The core SDK: the `LumoAuth` client, request signing for AAuth, and the error classes. Works in any PHP 8.1+ application. |
-| [`packages/symfony-bundle`](packages/symfony-bundle) | `lumoauth/symfony-bundle` | Symfony configuration, an autowired `LumoAuth` service, and a token handler for the security component. |
-| [`packages/laravel`](packages/laravel) | `lumoauth/laravel` | A Laravel service provider, the `LumoAuth` facade and the `lumoauth.permission` route middleware. |
+| [`packages/symfony-bundle`](packages/symfony-bundle) | `lumoauth/symfony-bundle` | Symfony configuration, an autowired `LumoAuth` service, a token handler for the security component, and the `#[RequirePoppySession]` attribute. |
+| [`packages/laravel`](packages/laravel) | `lumoauth/laravel` | A Laravel service provider, the `LumoAuth` facade, and the `lumoauth.permission` and `lumoauth.poppy` route middleware. |
 
 All of the LumoAuth SDKs are built against one shared contract
 ([`sdk-contract`](../sdk-contract)). They use the same namespaces, the same error
@@ -25,6 +25,7 @@ byte for byte.
 - [Install](#install)
 - [Quick start](#quick-start)
 - [Core concepts](#core-concepts)
+  - [Use a custom domain](#use-a-custom-domain)
 - [Configuration](#configuration)
 - [Guides](#guides)
   - [Check permissions](#check-permissions)
@@ -38,6 +39,7 @@ byte for byte.
   - [Delegation and token exchange](#delegation-and-token-exchange)
   - [Tokens for MCP servers](#tokens-for-mcp-servers)
   - [Per-tool checks for MCP servers](#per-tool-checks-for-mcp-servers)
+  - [Verify requests from personal agents](#verify-requests-from-personal-agents)
   - [AAuth: signed agent requests](#aauth-signed-agent-requests)
   - [Calls that the SDK does not wrap](#calls-that-the-sdk-does-not-wrap)
 - [Errors](#errors)
@@ -53,7 +55,7 @@ byte for byte.
 |---|---|
 | `lumoauth/lumoauth` | PHP 8.1 or later, `ext-json`, and a PSR-18 HTTP client with PSR-17 factories (for example Guzzle). AAuth signing also needs `ext-sodium`. |
 | `lumoauth/symfony-bundle` | Symfony 6.4 or 7 |
-| `lumoauth/laravel` | Laravel 10, 11 or 12 |
+| `lumoauth/laravel` | Laravel 11 or 12, which need PHP 8.2 or later |
 
 The SDK finds an installed PSR-18 client on its own through `php-http/discovery`.
 Guzzle, Symfony HttpClient and other common clients work.
@@ -63,10 +65,13 @@ Guzzle, Symfony HttpClient and other common clients work.
 ```bash
 composer require lumoauth/lumoauth guzzlehttp/guzzle   # plain PHP
 composer require lumoauth/symfony-bundle                # Symfony 6.4 / 7
-composer require lumoauth/laravel                       # Laravel 10 / 11 / 12
+composer require lumoauth/laravel                       # Laravel 11 / 12
 ```
 
-Skip `guzzlehttp/guzzle` when your application already has a PSR-18 client.
+Skip `guzzlehttp/guzzle` when your application already has a PSR-18 client. Each command
+installs the latest version of the package. [Packagist](https://packagist.org/packages/lumoauth/)
+lists the versions, and the [`release-notes`](release-notes) folder describes each
+release.
 
 ## Quick start
 
@@ -114,6 +119,8 @@ organization from the credential.
 
 **Base URL.** The hosted service runs in two regions. Use `https://app.lumoauth.dev` for
 the US region, which is the default. Use `https://eu.app.lumoauth.dev` for the EU region.
+An organization with its own domain uses that domain instead of a base URL and an
+organization slug. See [Use a custom domain](#use-a-custom-domain).
 
 **Credentials.** The client sends one credential with each request. The credential that
 you use determines which calls you can make:
@@ -123,8 +130,10 @@ you use determines which calls you can make:
 | Organization API key (`lmk_…`) | `apiKey:` or `LUMOAUTH_API_KEY`. The SDK sends it in the `X-API-Key` header. | The permission checks, the Zanzibar checks and the generated admin API. A check without a subject is about the user who created the key. API keys are not accepted on the ABAC, agent, approval or JIT calls. |
 | User access token | `tokenProvider:`. The SDK sends it as `Authorization: Bearer`. | Calls made for the signed-in user. Some calls need a scope; see the next table. |
 | Agent credential | `tokenProvider:` returning either the agent's access token from the client credentials grant, or an agent API key (`agk_…`). It is sent as `Authorization: Bearer`. | The agent calls (`agents`, `approvals`, `jit`), permission checks and Zanzibar checks. The agent's capabilities determine what it may do. |
+| Application credentials | `clientId:` and `clientSecret:`, or `LUMOAUTH_CLIENT_ID` and `LUMOAUTH_CLIENT_SECRET`. The SDK sends them with HTTP Basic. | Only the `poppy` calls. The application needs the `poppy:verify` scope. See [Verify requests from personal agents](#verify-requests-from-personal-agents). |
 
-When the client has both, a token from `tokenProvider` wins over the API key.
+When the client has both an API key and a token, the token from `tokenProvider` wins. The
+`poppy` calls send only the application credentials, never the API key or the token.
 
 ### Scopes
 
@@ -147,6 +156,76 @@ When a token lacks a scope, the server answers 403 and names the missing scopes.
 throws `LumoAuthPermissionDeniedError` and puts the names in `$requiredScopes`. See
 [Errors](#errors).
 
+### Use a custom domain
+
+An organization can serve LumoAuth on its own domain, for example
+`https://auth.acme.com`. Pass the domain as `customDomain`, and the client sends every
+request to it:
+
+```php
+<?php
+
+require __DIR__ . '/vendor/autoload.php';
+
+use LumoAuth\LumoAuth;
+
+$lumo = new LumoAuth(
+    customDomain: 'auth.acme.com',           // or 'https://auth.acme.com'
+    apiKey: getenv('LUMOAUTH_API_KEY'),
+);
+
+if ($lumo->permissions->check('document.edit')) {
+    echo "Allowed\n";
+}
+
+echo $lumo->issuer(), "\n";
+// https://auth.acme.com
+echo $lumo->auth->authorizationUrl('client_…', 'https://app.example.com/callback'), "\n";
+// https://auth.acme.com/api/v1/oauth/authorize?response_type=code&client_id=…
+```
+
+A custom domain changes four things:
+
+- **The organization ID is not needed.** The domain identifies the organization. When
+  you pass `orgId` too, the SDK never puts it in a path.
+- **No path has an `/orgs/...` segment.** The platform address
+  `/orgs/acme-corp/api/v1/oauth/token` is `/api/v1/oauth/token` on the custom domain. A
+  path without that segment, such as `/api/v1/authz/check`, stays the same. The custom
+  domain answers 404 to a path with the segment.
+- **The issuer is the bare domain.** Access tokens and ID tokens that LumoAuth issues
+  through the custom domain name `https://auth.acme.com` in `iss`. `$lumo->issuer()`
+  returns that value. On the platform host it returns
+  `https://app.lumoauth.dev/orgs/acme-corp/api/v1`.
+- **The custom domain wins over `baseUrl`.** When both are set, the SDK does not use the
+  base URL for any request. `$lumo->baseUrl` is then the custom domain.
+
+Every namespace follows these rules. The addresses that the SDK builds follow them too:
+the sign-in URL of `auth->authorizationUrl()`, and the token endpoint and the signed URL
+of `AAuthClient`.
+
+**AAuth has one exception: its issuer.** LumoAuth names the AAuth issuer with the
+platform address on every host. `AAuthClient` sends its requests to the custom domain.
+AAuth tokens still carry `https://app.lumoauth.dev/orgs/acme-corp/api/v1` as `iss`, and
+an agent token addresses that value as its audience. `$aauth->issuer()` returns it. With
+a custom domain, the method reads the value from the AAuth issuer metadata document, and
+it never builds the value from the domain. `$lumo->issuer()` is the issuer of OAuth and
+OpenID Connect only.
+
+The value is a host name or an `https://` origin. The SDK stores it as
+`https://auth.acme.com`, in lower case and without a trailing slash. It accepts `http://`
+only for `localhost`, `127.0.0.1` and `[::1]`. A value with a path, a query, a fragment
+or credentials throws `LumoAuthConfigError` when the client is created. With an empty
+value, no custom domain is set.
+
+Without the argument, the client reads `LUMOAUTH_CUSTOM_DOMAIN`. In Symfony, set
+`lumoauth.custom_domain`. In Laravel, set `custom_domain` in `config/lumoauth.php` or the
+same environment variable.
+
+Two things differ for calls that the SDK does not wrap. For a path that you build
+yourself, use `$lumo->http()->orgPath('/some/endpoint')`, which returns the right path
+in both forms. The generated client of `api()` cannot use a custom domain. See
+[Calls that the SDK does not wrap](#calls-that-the-sdk-does-not-wrap).
+
 ## Configuration
 
 Every constructor argument is optional. A missing value is read from the environment.
@@ -155,8 +234,11 @@ Every constructor argument is optional. A missing value is read from the environ
 |---|---|---|---|
 | `apiKey` | `LUMOAUTH_API_KEY` | none | Organization API key, sent as `X-API-Key` |
 | `baseUrl` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` | LumoAuth URL for your region |
-| `orgId` | `LUMOAUTH_ORG_ID` | none | Organization slug. Calls inside an organization throw `LumoAuthConfigError` without it. |
+| `orgId` | `LUMOAUTH_ORG_ID` | none | Organization slug. Calls inside an organization throw `LumoAuthConfigError` without it, unless `customDomain` is set. |
 | `tokenProvider` | none | none | A callable with no arguments that returns a bearer token or `null`. It runs before every request. |
+| `clientId` | `LUMOAUTH_CLIENT_ID` | none | Client ID of a confidential application. Only the `poppy` namespace uses it. |
+| `clientSecret` | `LUMOAUTH_CLIENT_SECRET` | none | Client secret of that application |
+| `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN` | none | The organization's own domain, such as `auth.acme.com`. It replaces `baseUrl`, and `orgId` is not needed. See [Use a custom domain](#use-a-custom-domain). |
 | `httpClient` | none | discovered | A PSR-18 client |
 | `requestFactory`, `streamFactory` | none | discovered | PSR-17 factories |
 
@@ -164,6 +246,7 @@ Every constructor argument is optional. A missing value is read from the environ
 $lumo = new LumoAuth();                                     // everything from the environment
 $lumo = new LumoAuth(apiKey: 'lmk_…', orgId: 'acme-corp');  // explicit
 $lumo = new LumoAuth(tokenProvider: fn () => $session->get('access_token'));
+$lumo = new LumoAuth(apiKey: 'lmk_…', customDomain: 'auth.acme.com');   // a custom domain needs no orgId
 ```
 
 The SDK does not read `AGENT_CLIENT_ID` or `AGENT_CLIENT_SECRET` by itself. The agent
@@ -380,6 +463,10 @@ integration with each framework's security layer.
   the `LumoAuth` facade and adds the `lumoauth.permission` middleware. The middleware
   checks the signed-in user's LumoAuth user ID, which it reads from a model attribute that
   you configure. See [`packages/laravel`](packages/laravel/README.md).
+
+Both packages also protect the routes that personal agents call: Symfony with the
+`#[RequirePoppySession]` attribute, and Laravel with the `lumoauth.poppy` middleware. See
+[Verify requests from personal agents](#verify-requests-from-personal-agents).
 
 ### Agents
 
@@ -688,6 +775,249 @@ or `agent`. The IDs and the tool name must not be empty. The server ID and the t
 must not contain `/`, `:`, `#` or `*`. A tool name has at most 80 characters. Bad input
 throws `LumoAuthValidationError`.
 
+### Verify requests from personal agents
+
+A personal agent is an AI assistant that acts for one person, and it sends a
+`Poppy-Session` header to your API, as the Personal Agent Protocol defines. The `poppy`
+namespace asks LumoAuth to verify that header. The answer says who the request is from:
+the personal agent, the user, the Session and the account.
+
+**Set up the application.** These calls do not use the API key or a bearer token. They
+authenticate with HTTP Basic as one of your organization's confidential applications.
+Under **Applications**, add the `poppy:verify` scope to the allowed scopes of that
+application. Then give its client ID and client secret to the client:
+
+```php
+use LumoAuth\LumoAuth;
+
+$lumo = new LumoAuth(
+    orgId: 'acme-corp',
+    clientId: getenv('LUMOAUTH_CLIENT_ID'),
+    clientSecret: getenv('LUMOAUTH_CLIENT_SECRET'),
+);
+```
+
+Without these arguments, the client reads `LUMOAUTH_CLIENT_ID` and
+`LUMOAUTH_CLIENT_SECRET`. When they are missing, every `poppy` call throws
+`LumoAuthConfigError` and sends nothing.
+
+**Set the public origin.** The personal agent signs each Session header for the address
+that it called, for example `https://shop.example.com/api/orders`. Behind a proxy or a
+load balancer, your server sees another host. The public origin therefore comes from your
+configuration. The SDK never builds the address from the `Host` header or from the
+`X-Forwarded-*` headers. The origin may carry a base path, such as
+`https://example.com/shop`.
+
+**Symfony.** Configure the bundle, and put `#[RequirePoppySession]` on a controller or on
+an action:
+
+```yaml
+# config/packages/lumoauth.yaml
+lumoauth:
+    org_id: '%env(LUMOAUTH_ORG_ID)%'
+    client_id: '%env(LUMOAUTH_CLIENT_ID)%'
+    client_secret: '%env(LUMOAUTH_CLIENT_SECRET)%'
+    poppy:
+        public_origin: 'https://shop.example.com'
+```
+
+```php
+<?php
+// src/Controller/ShopApiController.php
+
+namespace App\Controller;
+
+use LumoAuth\Resource\PoppyVerification;
+use LumoAuth\Symfony\Poppy\RequirePoppySession;
+use Symfony\Bundle\FrameworkBundle\Controller\AbstractController;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\Routing\Attribute\Route;
+
+final class ShopApiController extends AbstractController
+{
+    // A signed-out operation: every verified personal agent may call it.
+    #[Route('/api/catalog', methods: ['GET'])]
+    #[RequirePoppySession]
+    public function catalog(PoppyVerification $who): JsonResponse
+    {
+        return $this->json([
+            'products' => ['stormline-shell-m', 'trail-socks-3'],
+            'session' => $who->session->id,       // store a cart under this ID
+            'signed_in' => $who->signedIn,
+        ]);
+    }
+
+    // An account operation: the access token must carry the scope.
+    #[Route('/api/orders', methods: ['GET'])]
+    #[RequirePoppySession('orders:read')]
+    public function orders(PoppyVerification $who): JsonResponse
+    {
+        return $this->json([
+            'account' => $who->account->sub,      // the user in your LumoAuth organization
+            'agent' => $who->clientId,
+        ]);
+    }
+}
+```
+
+**Laravel.** Set the values in `.env`, and add the `lumoauth.poppy` middleware to a
+route. The scopes that the operation needs follow the colon:
+
+```dotenv
+LUMOAUTH_ORG_ID=acme-corp
+LUMOAUTH_CLIENT_ID=client_…
+LUMOAUTH_CLIENT_SECRET=…
+LUMOAUTH_POPPY_PUBLIC_ORIGIN=https://shop.example.com
+```
+
+```php
+<?php
+// routes/api.php
+
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Route;
+use LumoAuth\Laravel\Http\Middleware\RequirePoppySession;
+
+// A signed-out operation: every verified personal agent may call it.
+Route::get('/catalog', function (Request $request) {
+    $who = RequirePoppySession::verification($request);
+
+    return [
+        'products' => ['stormline-shell-m', 'trail-socks-3'],
+        'session' => $who->session->id,           // store a cart under this ID
+        'signed_in' => $who->signedIn,
+    ];
+})->middleware('lumoauth.poppy');
+
+// An account operation: the access token must carry the scope.
+Route::get('/orders', function (Request $request) {
+    $who = RequirePoppySession::verification($request);
+
+    return ['account' => $who->account->sub, 'agent' => $who->clientId];
+})->middleware('lumoauth.poppy:orders:read');
+```
+
+Both helpers do the same three things:
+
+- **Verified request.** The action runs, and it gets a `PoppyVerification`.
+- **Rejected request.** The action does not run. The personal agent gets the response
+  that LumoAuth gave. The helper sends its status, every header and its body, and it adds
+  nothing.
+- **SDK error.** The action does not run, and nothing is relayed. The error goes to the
+  framework's error handler, so the personal agent gets a generic 500 answer.
+
+The helpers send the full path of the request, exactly as the client sent it. This
+includes the prefix when the application runs under a path prefix. The helpers never read
+the request body. See the
+[Symfony bundle](packages/symfony-bundle/README.md#verify-requests-from-personal-agents)
+and the [Laravel package](packages/laravel/README.md#verify-requests-from-personal-agents)
+for the options of each helper.
+
+**Without a helper.** Call `verifyRequest()` yourself, and relay a rejection with one
+line:
+
+```php
+use LumoAuth\Error\LumoAuthError;
+
+try {
+    $who = $lumo->poppy->verifyRequest(
+        method: $_SERVER['REQUEST_METHOD'],
+        url: 'https://shop.example.com' . $_SERVER['REQUEST_URI'],   // the origin from your configuration
+        headers: getallheaders(),
+        requiredScope: 'orders:read',
+    );
+} catch (LumoAuthError $e) {
+    error_log($e->getMessage());   // about your own application: never send it to the personal agent
+    http_response_code(502);
+    exit;
+}
+
+if (!$who->active) {
+    $who->response->send();   // the status, the headers and the body that LumoAuth gave
+    exit;
+}
+
+header('Content-Type: application/json');
+echo json_encode(['account' => $who->account->sub, 'agent' => $who->clientId]);
+```
+
+Pass all the headers of the request. `verifyRequest()` sends only the five headers that
+the protocol reads: `Poppy-Session`, `Poppy-Version`, `Poppy-Extensions`, `Authorization`
+and `DPoP`. A cookie or an API key in the request never reaches LumoAuth. The method also
+drops the query of the URL.
+
+`verifyRequest()` takes three options:
+
+| Option | Meaning |
+|---|---|
+| `requiredScope` | The scopes that the operation needs, as a string or a list. Leave it out for a signed-out operation. |
+| `resource` | The resource identifier of your service, when it takes only tokens that were issued for it |
+| `allowReplay` | `true` accepts a Session header that was verified before. The default is `false`: a header is good for one verification. |
+
+For another framework, use the class that both helpers are built on. `PoppyGuard` takes
+the public origin once and then the raw request target of each request:
+
+```php
+$guard = $lumo->poppy->guard('https://shop.example.com');   // throws LumoAuthConfigError when the origin is missing
+
+$who = $guard->verify($_SERVER['REQUEST_METHOD'], $_SERVER['REQUEST_URI'], getallheaders(), 'orders:read');
+```
+
+For PSR-7 requests, `$guard->verifyPsrRequest($request, 'orders:read')` reads the method,
+the request target and the headers. `$who->response->toPsrResponse($responseFactory,
+$streamFactory)` builds the response to relay. The static method
+`Poppy::buildVerifyBody()` builds the request body without sending it.
+
+**The result.** `verifyRequest()` returns a `PoppyVerification`:
+
+| Property | Meaning |
+|---|---|
+| `active` | `true` for a verified request, `false` for a rejected one |
+| `clientId`, `clientName` | The personal agent. LumoAuth checked the `clientId`. The name is the agent's own claim. |
+| `userId` | The agent's stable name for its user. It is not an account. |
+| `agentId` | Set when the personal agent runs several agents for one user |
+| `session` | A `PoppySession` with `id`, `sid`, `isNew` and `startedAt` |
+| `signedIn`, `account` | Whether the request carried a valid access token. `account` is then a `PoppyAccount` with `sub`, `scope`, `scopes`, `aud`, `exp` and `tokenType`. |
+| `version`, `extensions` | The `Poppy-Version` of the request, and the extensions that it declares |
+| `error`, `errorDescription`, `scope` | Set for a rejected request, for example `invalid_session` |
+| `response` | Set for a rejected request: a `PoppyResponse` with `status`, `headers` and `body` |
+
+Use `account->sub` to find account data. Never use `userId` for that, because the
+personal agent chose that value.
+
+**Rejections and errors.** A rejection is a result, not an exception. Relay `response`
+unchanged. A rejection with a body is JSON. A rejection without a body, such as a 401
+with `WWW-Authenticate`, has no `Content-Type`.
+
+An SDK error is never relayed. `verifyRequest()` throws when LumoAuth cannot be reached,
+and when LumoAuth rejects your own application with 401, 403, 404 or 429. It also throws
+`LumoAuthError` for a 200 answer that is neither a verified result nor a complete
+rejection. Such an answer is never returned as verified. In each case, answer the
+personal agent with a 5xx status, and keep the error message out of the response.
+
+**Look up or end a Session.** Sometimes you must know the state of a Session when the
+personal agent sent no request. The main case is a browser that joined the Session.
+
+```php
+$status = $lumo->poppy->getSessionStatus($who->clientId, $who->session->sid);
+// $status->status is 'active', 'ended' or 'unknown'
+if (!$status->isActive()) {
+    // drop the browser's cookie
+} elseif (!$status->signedIn) {
+    // keep the Session, and treat the browser as signed out
+}
+
+$ended = $lumo->poppy->endSession($who->clientId, $who->session->sid);   // false: it had ended before
+```
+
+`getSessionStatus()` returns a `PoppySessionStatus` with `status`, `userId`, `agentId`,
+`account`, `signedIn` and `lastSeenAt`. An unknown Session has the status `unknown`.
+`endSession()` throws `LumoAuthNotFoundError` for an unknown Session. Both methods throw
+`LumoAuthValidationError` for an empty argument, before they send anything.
+
+The LumoAuth guide explains the checks, the replay rule and the browser join:
+[Session verification](https://docs.lumoauth.dev/agents/personal-agent-protocol-verify).
+
 ### AAuth: signed agent requests
 
 AAuth gives an agent a key pair. The agent signs each request with its private key
@@ -718,6 +1048,13 @@ $response = $aauth->signedRequest('GET', 'https://rs.example/docs', $grant['acce
 - `signedRequest()` sends the bearer token and a signature that covers it. It returns
   the PSR-7 response without mapping errors.
 - `discoverIssuer()` and `discoverResource($url)` fetch the discovery documents for AAuth.
+- The addresses come from `$lumo->http()`. When `$lumo` has a custom domain, the token
+  endpoint is on that domain, the signature covers that URL, and `orgId:` is not needed.
+- `issuer()` returns the AAuth issuer: the `iss` of AAuth tokens, and the audience of an
+  agent token. It has the platform form, `https://app.lumoauth.dev/orgs/acme-corp/api/v1`,
+  also with a custom domain. There the method reads it from the `issuer` member of the
+  document that `discoverIssuer()` fetches, and it keeps the value for later calls. To set
+  the issuer yourself, pass it as the fourth constructor argument, `issuer:`.
 
 The signatures match the shared test vector in
 [`sdk-contract/vectors/aauth-rfc9421.json`](../sdk-contract/vectors/aauth-rfc9421.json).
@@ -734,8 +1071,19 @@ $http = $lumo->http();
 $data = $http->request('GET', $http->orgPath('/some/endpoint'));
 ```
 
+`orgPath()` returns `/orgs/acme-corp/api/v1/some/endpoint` on the platform host and
+`/api/v1/some/endpoint` on a custom domain. When you write a path yourself for a client
+with a custom domain, write it without the `/orgs/...` segment. A path that starts with
+the segment of the client's own organization still works: the SDK removes the segment
+when the client has that `orgId`. `$http->url($route)` returns the full URL of a route
+from `LumoAuth\Routes`.
+
 For the full REST API, install the generated client and pass it the configuration from
-`api()`. The configuration carries the base URL and the client's credential:
+`api()`. The configuration carries the base URL and the client's credential. The
+generated client calls the platform address, and its paths carry `/orgs/{orgId}`. A
+client with a custom domain therefore throws `LumoAuthConfigError` from `api()`. Create a
+second client without `customDomain` for the generated client: the platform address of
+an organization keeps working next to its custom domain.
 
 ```bash
 composer require lumoauth/api-client
@@ -888,7 +1236,22 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `getToken($serverId, $subjectToken = null)` | A token for one MCP server. `$serverId` is the server's https URL | any token |
 | `authorizeTool($serverId, $subjectType, $subjectId, $tool)` | The decision for one tool, as `McpToolDecision`. `$serverId` is the `mcp_…` ID | the MCP server's own token with `mcp:authorize` |
 
-**`LumoAuth`**: `http()`, `api()`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
+**`$lumo->poppy`** (org, application credentials with `poppy:verify`)
+
+| Method | What it does |
+|---|---|
+| `verifyRequest($method, $url, $headers, $requiredScope = null, $resource = null, $allowReplay = false)` | Verifies a request from a personal agent. Returns `PoppyVerification`; a rejection has `active` set to `false` and the `response` to relay. |
+| `verifyPsrRequest($request, $publicOrigin, $requiredScope = null, $resource = null, $allowReplay = false)` | `verifyRequest()` for a PSR-7 request |
+| `guard($publicOrigin)` | A `PoppyGuard` for one public origin, with `verify($method, $target, $headers, …)` and `verifyPsrRequest($request, …)` |
+| `getSessionStatus($personalAgent, $sid)` | The state of a Session, as `PoppySessionStatus` |
+| `endSession($personalAgent, $sid)` | Ends a Session. Returns `true`, or `false` when it had ended before. |
+| `Poppy::buildVerifyBody($publicOrigin, $method, $target, $headers, $requiredScope = null, $resource = null, $allowReplay = false)` | Static, no I/O: the JSON body of the verification call |
+
+`PoppyResponse` relays a rejection: `send()`, `toPsrResponse($responseFactory,
+$streamFactory)`, `relayHeaders()`, `content()` and `contentType()`.
+
+**`LumoAuth`**: `http()`, `api()`, `issuer()`, the read-only properties `baseUrl`, `orgId`
+and `customDomain`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
 
 ## Troubleshooting
 
@@ -909,31 +1272,61 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `LumoAuthValidationError` from `mcp->getToken()` | The server ID is not an https URL, for example `urn:mcp:…` | Pass the MCP server's URL, such as `https://mcp.example.com/mcp` |
 | `LumoAuthPermissionDeniedError` (`insufficient_scope` or `forbidden`) from `mcp->authorizeTool()` | The token lacks `mcp:authorize`, or its client is not in the server's `tool_authorizer_client_ids` | Request `mcp:authorize` with the MCP server's own client, and add the client as a tool authorizer |
 | `LumoAuthNotFoundError` (`unknown_server`) from `agents->authorizeMcpTool()` | The ID is not an active registered MCP server | Pass the `mcp_…` ID, not the Resource URI |
+| `LumoAuthConfigError` about the client ID and the client secret from a `poppy` call | The client has no application credentials | Pass `clientId` and `clientSecret`, or set `LUMOAUTH_CLIENT_ID` and `LUMOAUTH_CLIENT_SECRET` |
+| `LumoAuthPermissionDeniedError` (`insufficient_scope`) from a `poppy` call | The application lacks the `poppy:verify` scope | Add `poppy:verify` to the allowed scopes of the application under **Applications** |
+| `LumoAuthAuthenticationError` (`invalid_client`) from a `poppy` call | The client ID or secret is wrong, or the application is not a confidential application of the organization | Use the credentials of a confidential application of this organization |
+| Every request from a personal agent is rejected with `invalid_session`, and the description names the URL (`htu`) | The public origin is not the address that the personal agent calls | Set the public origin to that address, including a base path |
 | `LumoAuthRateLimitError` | Too many requests | Wait `retryAfter` seconds and retry |
-| `LumoAuthConfigError: orgId is required` | The call runs inside an organization | Pass `orgId` or set `LUMOAUTH_ORG_ID` |
+| `LumoAuthConfigError: orgId is required` | The call runs inside an organization | Pass `orgId` or set `LUMOAUTH_ORG_ID`. With a custom domain, pass `customDomain` instead. |
+| `LumoAuthNotFoundError` on every call to an organization's own domain | The client has the domain as `baseUrl`, so its paths carry `/orgs/...` | Pass the domain as `customDomain` or set `LUMOAUTH_CUSTOM_DOMAIN` |
+| `LumoAuthConfigError` about the custom domain when the client is created | The value has a path, a query, a fragment or credentials, or it uses `http://` for another host than `localhost` | Pass the host name only, such as `auth.acme.com` |
 | `LumoAuthConfigError: AAuth signing needs ext-sodium` | `ext-sodium` is missing | Install or enable `ext-sodium` |
 
 ## Versioning and compatibility
 
-The packages follow semantic versioning, and releases are tagged on Packagist. The
-framework packages require `lumoauth/lumoauth` `^1.0`. This SDK needs version 1.0.0 or
-later of the LumoAuth API, as recorded in `sdk-contract/features.json`.
+The packages follow semantic versioning. Composer installs the latest version of each
+package. Packagist lists every version of
+[`lumoauth/lumoauth`](https://packagist.org/packages/lumoauth/lumoauth),
+[`lumoauth/symfony-bundle`](https://packagist.org/packages/lumoauth/symfony-bundle) and
+[`lumoauth/laravel`](https://packagist.org/packages/lumoauth/laravel), and the
+[`release-notes`](release-notes) folder describes each release.
+
+The three packages are released together under one version number. Each framework
+package requires the core package of the same major version. This SDK needs version
+1.0.0 or later of the LumoAuth API, as recorded in `sdk-contract/features.json`.
 
 ## Development
 
 This repository is a Composer monorepo. The root `composer.json` installs the core
-package through a `path` repository and runs its tests. The framework packages are only
-validated here. Applications install them from their own Packagist mirrors.
+package through a `path` repository. It also installs Symfony and Laravel as dev
+dependencies, so the tests of the framework packages run here against the real
+frameworks. Applications install the packages from their own Packagist mirrors.
 
 ```bash
 composer install
-vendor/bin/phpunit                                   # the contract tests skip when ../sdk-contract is missing
-composer validate-packages                           # composer validate for every package
-python3 ../sdk-contract/scripts/gen-php-routes.py    # regenerate packages/lumoauth/src/Routes.php
+vendor/bin/phpunit                                           # the contract tests skip when ../sdk-contract is missing
+composer validate --strict --no-check-all --no-check-lock    # the root manifest
+composer validate-packages                                   # composer validate for every package
+python3 ../sdk-contract/scripts/gen-php-routes.py            # regenerate packages/lumoauth/src/Routes.php
 ```
 
+`composer.lock` is not committed, so each PHP version resolves its own tools. PHP 8.1
+gets PHPUnit 10 and Symfony 6.4. Later PHP versions get PHPUnit 11, Symfony 7 and
+Laravel 12.
+
+Laravel 11 and 12 need PHP 8.2. On PHP 8.1, remove the dependency before you install,
+and do not commit that change:
+
+```bash
+composer remove --dev --no-update laravel/framework
+composer install
+```
+
+The Laravel tests then skip and give this reason. The Symfony tests run on every PHP
+version.
+
 `Routes.php` is generated from `sdk-contract/routes.json`; do not edit it by hand. CI
-runs the tests on PHP 8.1, 8.3 and 8.4 with `ext-sodium`. CI also checks that
+runs the same steps on PHP 8.1, 8.3 and 8.4 with `ext-sodium`. CI also checks that
 `Routes.php` matches the contract.
 
 Publishing follows `playbooks/sdk-publish-packagist.md`. Each package directory is split

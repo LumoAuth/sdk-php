@@ -20,6 +20,7 @@ use Illuminate\Support\Facades\Facade;
  * @property-read \LumoAuth\Resource\Approvals $approvals
  * @property-read \LumoAuth\Resource\Jit $jit
  * @property-read \LumoAuth\Resource\Mcp $mcp
+ * @property-read \LumoAuth\Resource\Poppy $poppy
  * @property-read \LumoAuth\Resource\Delegation $delegation
  * @property-read \LumoAuth\Resource\Auth $auth
  *

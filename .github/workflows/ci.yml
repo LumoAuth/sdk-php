@@ -8,28 +8,41 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
+        # 8.1 is the floor that the packages declare. composer.lock is not committed,
+        # so each version resolves its own tools: PHPUnit 10 and Symfony 6.4 on 8.1,
+        # PHPUnit 11, Symfony 7 and Laravel 12 on 8.3 and 8.4.
         php: ['8.1', '8.3', '8.4']
     steps:
       - uses: actions/checkout@v7
-      # The contract and spec live in sibling repos; check them out so the
-      # routes/errors/vector conformance tests run instead of skipping.
+      # The contract lives in its own repository. Check it out so that the routes,
+      # errors and vector tests run instead of skipping. actions/checkout only
+      # writes inside the workspace, so it goes into a subdirectory.
       - uses: actions/checkout@v7
         with:
           repository: LumoAuth/sdk-contract
-          path: ../sdk-contract
+          path: sdk-contract
         continue-on-error: true
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
           extensions: sodium, mbstring, json
+          coverage: none
+      # Laravel 11 and 12 need PHP 8.2, and Composer blocks Laravel 10 because of
+      # security advisories. On 8.1 the Laravel tests skip and say so.
+      - name: Laravel cannot be installed on PHP 8.1
+        if: matrix.php == '8.1'
+        run: composer remove --dev --no-update --no-interaction laravel/framework
+      # --no-check-all: the root requires its own core package from a path repository as @dev.
+      - run: composer validate --strict --no-check-all --no-check-lock
       - run: composer install --no-interaction --no-progress --prefer-dist
       - run: composer validate-packages
       - run: vendor/bin/phpunit
         env:
-          LUMO_SDK_CONTRACT: ${{ github.workspace }}/../sdk-contract
+          LUMO_SDK_CONTRACT: ${{ github.workspace }}/sdk-contract
       - name: Routes.php is generated from the contract
-        if: hashFiles('../sdk-contract/routes.json') != ''
+        if: hashFiles('sdk-contract/routes.json') != ''
         run: |
-          python3 ../sdk-contract/scripts/gen-php-routes.py /tmp/Routes.php
+          python3 sdk-contract/scripts/gen-php-routes.py /tmp/Routes.php
           diff -u packages/lumoauth/src/Routes.php /tmp/Routes.php
