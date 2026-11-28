@@ -11,6 +11,11 @@ return [
     // Organization API key, sent as X-API-Key. The lumoauth.permission middleware
     // asks about other users, so this key needs the authz:check scope.
     'api_key' => env('LUMOAUTH_API_KEY'),
+    // The identifier of your API: the `resource` that clients ask access tokens for, such as
+    // https://api.example.com. When it is set, the lumoauth.auth middleware and the lumoauth
+    // guard accept only JWT access tokens whose `aud` names it. Without it they also accept
+    // tokens that were issued for another API, because LumoAuth's userinfo endpoint does.
+    'audience' => env('LUMOAUTH_AUDIENCE'),
     // User model attribute that holds the user's LumoAuth user ID (the `sub` of
     // their LumoAuth tokens). The lumoauth.permission middleware checks that ID.
     'user_subject_attribute' => env('LUMOAUTH_USER_SUBJECT_ATTRIBUTE', 'lumoauth_sub'),

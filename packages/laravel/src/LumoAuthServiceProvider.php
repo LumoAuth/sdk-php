@@ -5,11 +5,17 @@ declare(strict_types=1);
 namespace LumoAuth\Laravel;
 
 use Illuminate\Contracts\Http\Kernel;
+use Illuminate\Http\Request;
 use Illuminate\Routing\Router;
 use Illuminate\Support\ServiceProvider;
+use LumoAuth\Error\LumoAuthAuthenticationError;
+use LumoAuth\Error\LumoAuthError;
+use LumoAuth\Laravel\Auth\LumoAuthUser;
+use LumoAuth\Laravel\Http\Middleware\AuthenticateBearerToken;
 use LumoAuth\Laravel\Http\Middleware\RequirePermission;
 use LumoAuth\Laravel\Http\Middleware\RequirePoppySession;
 use LumoAuth\LumoAuth;
+use LumoAuth\Resource\AccessTokenCheck;
 
 final class LumoAuthServiceProvider extends ServiceProvider
 {
@@ -31,8 +37,44 @@ final class LumoAuthServiceProvider extends ServiceProvider
         });
         $this->app->alias(LumoAuth::class, 'lumoauth');
 
+        $this->app->bind(AuthenticateBearerToken::class, static function ($app): AuthenticateBearerToken {
+            return new AuthenticateBearerToken(
+                $app->make(LumoAuth::class),
+                $app['config']->get('lumoauth.audience'),
+                $app->bound('auth') ? $app->make('auth') : null,
+                $app->bound('log') ? $app->make('log') : null,
+            );
+        });
+
+        // The guard `lumoauth` (`auth:lumoauth`, `Auth::guard('lumoauth')`): a bearer token
+        // that LumoAuth accepts gives a LumoAuthUser. Prefer the `lumoauth.auth` middleware
+        // for an API: it also answers 401 with the RFC 6750 WWW-Authenticate header.
+        $this->callAfterResolving('auth', static function ($auth, $app): void {
+            $auth->viaRequest('lumoauth', static function (Request $request) use ($app): ?LumoAuthUser {
+                $token = $request->bearerToken();
+                if ($token === null || $token === '') {
+                    return null;
+                }
+                try {
+                    return new LumoAuthUser((new AccessTokenCheck($app->make(LumoAuth::class), $app['config']->get('lumoauth.audience')))->check($token));
+                } catch (LumoAuthAuthenticationError) {
+                    return null;
+                } catch (LumoAuthError $e) {
+                    if ($app->bound('log')) {
+                        $app->make('log')->warning('A bearer access token could not be checked: ' . $e->getMessage());
+                    }
+
+                    return null;
+                }
+            });
+        });
+
         $this->app->bind(RequirePoppySession::class, static function ($app): RequirePoppySession {
-            return new RequirePoppySession($app->make(LumoAuth::class), $app['config']->get('lumoauth.poppy.public_origin'));
+            return new RequirePoppySession(
+                $app->make(LumoAuth::class),
+                $app['config']->get('lumoauth.poppy.public_origin'),
+                $app->bound('log') ? $app->make('log') : null,
+            );
         });
     }
 
@@ -44,5 +86,11 @@ final class LumoAuthServiceProvider extends ServiceProvider
         $router = $this->app->make(Router::class);
         $router->aliasMiddleware('lumoauth.permission', RequirePermission::class);
         $router->aliasMiddleware('lumoauth.poppy', RequirePoppySession::class);
+        $router->aliasMiddleware('lumoauth.auth', AuthenticateBearerToken::class);
+
+        $config = $this->app['config'];
+        if ($config->get('auth.guards.lumoauth') === null) {
+            $config->set('auth.guards.lumoauth', ['driver' => 'lumoauth']);
+        }
     }
 }

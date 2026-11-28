@@ -26,6 +26,10 @@ The first command installs the latest version.
 
 Package discovery registers the service provider and the facade alias.
 
+The SDK sends its requests through a PSR-18 client and finds one by itself. A Laravel
+application already has `guzzlehttp/guzzle`, which is such a client, so nothing else is
+needed. In an application without it, run `composer require guzzlehttp/guzzle`.
+
 ## Configuration
 
 ```dotenv
@@ -41,6 +45,7 @@ LUMOAUTH_API_KEY=lmk_…
 | `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | none; the organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | none; sent as `X-API-Key` |
 | `user_subject_attribute` | `LUMOAUTH_USER_SUBJECT_ATTRIBUTE` | `lumoauth_sub`; the user model attribute that holds the LumoAuth user ID |
+| `audience` | `LUMOAUTH_AUDIENCE` | none; the identifier of your API, such as `https://api.example.com`. When it is set, `lumoauth.auth` and the `lumoauth` guard accept only JWT access tokens whose `aud` names it. |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | none; the client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | none; the client secret of that application |
 | `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | none; the address that personal agents call, such as `https://shop.example.com`. The `lumoauth.poppy` middleware needs it. |
@@ -113,6 +118,39 @@ user's own access token:
 $asUser = new \LumoAuth\LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => session('lumoauth_access_token'));
 $asUser->permissions->check('document.edit');
 ```
+
+## Accept bearer tokens from LumoAuth
+
+For an API, `lumoauth.auth` authenticates the request with a LumoAuth access token
+(`Authorization: Bearer …`). LumoAuth checks the token through its userinfo endpoint.
+
+```php
+use Illuminate\Http\Request;
+
+Route::middleware('lumoauth.auth')->group(function () {
+    Route::get('/me', fn (Request $request) => ['sub' => $request->user()->sub()]);
+    Route::put('/documents/{id}', UpdateDocument::class)->middleware('lumoauth.permission:documents.edit');
+});
+```
+
+| Situation | Response |
+|---|---|
+| No token | 401 with `WWW-Authenticate: Bearer realm="api"` |
+| LumoAuth refuses the token, or it is for another API (with `audience` set) | 401 with `WWW-Authenticate: Bearer realm="api", error="invalid_token", …` |
+| LumoAuth cannot be reached | 503 `temporarily_unavailable`; the cause is logged |
+| The token is valid | `$request->user()` is a `LumoAuth\Laravel\Auth\LumoAuthUser` and the request continues |
+
+`LumoAuthUser` has `sub()`, `claims()` and the attribute `lumoauth_sub`, which
+`lumoauth.permission` reads, so the two middlewares work together. The package also
+registers the guard `lumoauth` (`auth:lumoauth`, `Auth::guard('lumoauth')`) with the same
+check. Laravel's own `auth` middleware answers without the `WWW-Authenticate` header and
+may redirect to a login route, so prefer `lumoauth.auth` for an API.
+
+**Tokens for other APIs.** LumoAuth's userinfo endpoint also accepts an access token that
+was issued for another API (`aud` names that API). Set `LUMOAUTH_AUDIENCE` to your API's
+identifier, the `resource` that clients ask tokens for, to accept only tokens for your
+API. Then only JWT access tokens are accepted, because an opaque token shows no audience
+here.
 
 ## Route middleware
 
@@ -213,7 +251,7 @@ Route::post('/mcp', McpEndpoint::class)->middleware(RequirePoppySession::using(
 |---|---|
 | LumoAuth verifies the request | The route runs. `RequirePoppySession::verification($request)` returns the `PoppyVerification`. The result is also in the request attribute `lumoauth.poppy`. |
 | LumoAuth rejects the request | The route does not run. The personal agent gets the response that LumoAuth gave: its status, every header and its body. |
-| The SDK throws an error | The route does not run, and nothing is relayed. Laravel answers 500. This happens when LumoAuth cannot be reached, and when it rejects your own application with 401, 403, 404 or 429. |
+| The SDK throws an error | The route does not run, and nothing is relayed. The personal agent gets `503` `temporarily_unavailable` with `Cache-Control: no-store`, and the cause is logged as a warning in the application log. This happens when LumoAuth cannot be reached, when the protocol is switched off for the organization (404), and when LumoAuth rejects your own application with 401, 403 or 429. |
 | `poppy.public_origin` is missing or malformed | The middleware throws `LumoAuthConfigError` when Laravel creates it, and Laravel answers 500 |
 
 - **The public origin comes from configuration.** The middleware builds the URL from

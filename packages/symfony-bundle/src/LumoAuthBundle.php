@@ -8,6 +8,9 @@ use LumoAuth\LumoAuth;
 use LumoAuth\Symfony\Poppy\PoppyVerificationValueResolver;
 use LumoAuth\Symfony\Poppy\RequirePoppySessionListener;
 use LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler;
+use LumoAuth\Symfony\Security\LumoAuthEntryPoint;
+use LumoAuth\Symfony\Security\LumoAuthPermissionVoter;
+use LumoAuth\Symfony\Security\LumoAuthUserProvider;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
@@ -31,12 +34,18 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service_c
  *
  * # config/packages/security.yaml
  * security:
+ *     providers:
+ *         lumoauth: { id: LumoAuth\Symfony\Security\LumoAuthUserProvider }
  *     firewalls:
  *         api:
  *             pattern: ^/api
  *             stateless: true
+ *             provider: lumoauth
+ *             entry_point: LumoAuth\Symfony\Security\LumoAuthEntryPoint
  *             access_token:
  *                 token_handler: LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler
+ *
+ * Then `#[IsGranted('documents.edit')]` asks LumoAuth (LumoAuthPermissionVoter).
  *
  * To protect the routes that personal agents call (Personal Agent Protocol), also
  * set the credentials of a confidential application and the public origin, and
@@ -63,6 +72,8 @@ final class LumoAuthBundle extends AbstractBundle
                 ->scalarNode('api_key')->defaultValue('%env(default::LUMOAUTH_API_KEY)%')->info('Organization API key (sent as X-API-Key)')->end()
                 ->scalarNode('http_client')->defaultNull()->info('Service id of a PSR-18 client; discovered when null')->end()
                 ->scalarNode('user_identifier_claim')->defaultValue('sub')->info('userinfo claim used as the Symfony user identifier')->end()
+                ->scalarNode('audience')->defaultValue('%env(default::LUMOAUTH_AUDIENCE)%')->info('The identifier of your API, such as https://api.example.com. When set, the access-token handler accepts only JWT access tokens whose aud names it')->end()
+                ->booleanNode('permission_voter')->defaultTrue()->info('Register the voter that asks LumoAuth about permission attributes such as documents.edit')->end()
                 ->scalarNode('client_id')->defaultValue('%env(default::LUMOAUTH_CLIENT_ID)%')->info('Client ID of a confidential application whose allowed scopes include poppy:verify')->end()
                 ->scalarNode('client_secret')->defaultValue('%env(default::LUMOAUTH_CLIENT_SECRET)%')->info('Client secret of that application')->end()
                 ->arrayNode('poppy')
@@ -95,12 +106,23 @@ final class LumoAuthBundle extends AbstractBundle
 
         $services->set(LumoAuthAccessTokenHandler::class)
             ->arg('$lumo', service(LumoAuth::class))
-            ->arg('$identifierClaim', $config['user_identifier_claim']);
+            ->arg('$identifierClaim', $config['user_identifier_claim'])
+            ->arg('$audience', $config['audience']);
+        $services->set(LumoAuthUserProvider::class);
+        $services->set(LumoAuthEntryPoint::class);
+        if ($config['permission_voter']) {
+            $services->set(LumoAuthPermissionVoter::class)
+                ->arg('$lumo', service(LumoAuth::class))
+                ->arg('$identifierClaim', $config['user_identifier_claim'])
+                ->arg('$logger', service('logger')->nullOnInvalid())
+                ->tag('security.voter');
+        }
 
         // Personal Agent Protocol: #[RequirePoppySession] on a controller or an action.
         $services->set(RequirePoppySessionListener::class)
             ->arg('$lumo', service_closure(LumoAuth::class))
             ->arg('$publicOrigin', $config['poppy']['public_origin'])
+            ->arg('$logger', service('logger')->nullOnInvalid())
             ->tag('kernel.event_listener', ['event' => 'kernel.controller', 'method' => 'onKernelController']);
         $services->set(PoppyVerificationValueResolver::class)
             ->tag('controller.argument_value_resolver', ['priority' => 120]);

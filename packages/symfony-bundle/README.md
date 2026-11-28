@@ -19,9 +19,12 @@ composer require lumoauth/symfony-bundle
 
 The command installs the latest version.
 [Packagist](https://packagist.org/packages/lumoauth/symfony-bundle) lists the versions.
+It also installs `symfony/http-client` and `nyholm/psr7`: the SDK sends its requests
+through a PSR-18 client, and finds Symfony's own client and these factories by itself.
+To use another client, set `http_client` to the ID of a PSR-18 client service.
 
-The package type is `symfony-bundle`, so Symfony Flex adds it to `config/bundles.php`.
-Without Flex, add it yourself:
+Add the bundle to `config/bundles.php`. Symfony Flex does not do it for this package,
+because the package has no Flex recipe:
 
 ```php
 // config/bundles.php
@@ -58,6 +61,8 @@ lumoauth:
 | `api_key` | `LUMOAUTH_API_KEY` | Organization API key, sent as `X-API-Key` |
 | `http_client` | `null` | Service ID of a PSR-18 client. When it is `null`, the SDK finds one. |
 | `user_identifier_claim` | `sub` | The userinfo claim that becomes the user identifier in Symfony |
+| `audience` | `LUMOAUTH_AUDIENCE` | The identifier of your API, such as `https://api.example.com`. When it is set, the access-token handler accepts only JWT access tokens whose `aud` names it. |
+| `permission_voter` | `true` | Registers `LumoAuthPermissionVoter` |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | Client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | Client secret of that application |
 | `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | The address that personal agents call, such as `https://shop.example.com`. `#[RequirePoppySession]` needs it. |
@@ -136,18 +141,51 @@ in `user_identifier_claim`.
 ```yaml
 # config/packages/security.yaml
 security:
+    providers:
+        lumoauth: { id: LumoAuth\Symfony\Security\LumoAuthUserProvider }
     firewalls:
         api:
             pattern: ^/api
             stateless: true
+            provider: lumoauth
+            entry_point: LumoAuth\Symfony\Security\LumoAuthEntryPoint
             access_token:
                 token_handler: LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler
+    access_control:
+        - { path: ^/api, roles: IS_AUTHENTICATED }
 ```
 
-- Your firewall's user provider loads the user by that identifier.
-- The badge also carries every userinfo claim as attributes.
-- An invalid or expired token causes a `BadCredentialsException`, and Symfony answers 401.
-- When LumoAuth cannot be reached, the request also fails with 401.
+```php
+use LumoAuth\Symfony\Security\LumoAuthUser;
+use Symfony\Component\Security\Http\Attribute\CurrentUser;
+use Symfony\Component\Security\Http\Attribute\IsGranted;
+
+#[IsGranted('documents.edit')]
+public function edit(string $id, #[CurrentUser] LumoAuthUser $user): JsonResponse
+{
+    return new JsonResponse(['document' => $id, 'by' => $user->getSub()]);
+}
+```
+
+- `LumoAuthUserProvider` keeps no users: it gives a `LumoAuthUser` with the identifier
+  and the userinfo claims (`getSub()`, `getClaims()`). Your own provider works too: it
+  loads the user by the identifier, and the badge carries every userinfo claim as
+  attributes.
+- `LumoAuthPermissionVoter` answers `isGranted()` for an attribute in the form of a
+  LumoAuth permission (lower case with a dot, such as `documents.edit`) and no subject.
+  It asks LumoAuth with the API key whether the person holds the permission, so the key
+  needs the `authz:check` scope. It abstains on roles, on other attributes and on checks
+  with a subject, and denies when LumoAuth cannot be reached. Set `permission_voter:
+  false` to leave it out.
+- A request without a token gets 401 with `WWW-Authenticate: Bearer realm="api"` from
+  `LumoAuthEntryPoint`. An invalid or expired token causes a `BadCredentialsException`,
+  and Symfony answers 401 with `error="invalid_token"`. When LumoAuth cannot be reached,
+  the request also fails with 401.
+- **Tokens for other APIs.** LumoAuth's userinfo endpoint also accepts an access token
+  that was issued for another API (`aud` names that API). Set `audience` to your API's
+  identifier, the `resource` that clients ask tokens for, to accept only tokens for your
+  API. Then only JWT access tokens are accepted, because an opaque token shows no
+  audience here.
 
 ## Verify requests from personal agents
 
@@ -223,7 +261,7 @@ An attribute on an action replaces the attribute on its class.
 |---|---|
 | LumoAuth verifies the request | The action runs. It takes the result as a `PoppyVerification` argument. The result is also in the request attribute `lumoauth.poppy` (`PoppyGuard::REQUEST_ATTRIBUTE`). |
 | LumoAuth rejects the request | The action does not run. The personal agent gets the response that LumoAuth gave: its status, every header and its body. Symfony's error page is not used. |
-| The SDK throws an error | The action does not run, and nothing is relayed. Symfony answers 500. This happens when LumoAuth cannot be reached, and when it rejects your own application with 401, 403, 404 or 429. |
+| The SDK throws an error | The action does not run, and nothing is relayed. The personal agent gets `503` `temporarily_unavailable` with `Cache-Control: no-store`, and the cause is logged as a warning through the `logger` service. This happens when LumoAuth cannot be reached, when the protocol is switched off for the organization (404), and when LumoAuth rejects your own application with 401, 403 or 429. |
 | `poppy.public_origin` is missing | A protected action throws `LumoAuthConfigError`, and Symfony answers 500. A malformed value fails every request. |
 
 - **The public origin comes from configuration.** The bundle builds the URL from

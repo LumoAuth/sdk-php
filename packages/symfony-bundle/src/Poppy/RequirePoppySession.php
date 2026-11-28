@@ -16,8 +16,10 @@ namespace LumoAuth\Symfony\Poppy;
  *   argument, or from the request attribute `PoppyGuard::REQUEST_ATTRIBUTE`.
  * - Refused: the action does not run. The personal agent gets the response that
  *   LumoAuth gave, unchanged.
- * - LumoAuth is unreachable or rejects your application: the SDK error is thrown,
- *   and Symfony answers 500.
+ * - LumoAuth is unreachable, the protocol is switched off (404), or LumoAuth rejects
+ *   your application: the action does not run, the personal agent gets 503
+ *   `temporarily_unavailable` with `Cache-Control: no-store`, and the cause is logged
+ *   (service `logger`). Nothing of LumoAuth's answer is relayed.
  *
  * An attribute on an action replaces the attribute on its class. The bundle needs
  * `lumoauth.poppy.public_origin`.

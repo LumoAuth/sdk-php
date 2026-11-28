@@ -494,6 +494,21 @@ $agent = new LumoAuth(orgId: 'acme-corp', tokenProvider: function () use ($base,
 An agent API key (`agk_…`) does not expire in this way. Return it from the provider:
 `tokenProvider: fn () => getenv('LUMOAUTH_AGENT_KEY')`.
 
+**Get a token with workload attestation.** An agent with the **Workload** identity type
+has no secret. Its runtime (GitHub Actions, AWS, Azure, Google Cloud, Kubernetes or
+SPIFFE) gives the workload an OIDC token, and `attest()` exchanges it for a short-lived
+access token of the agent. The request sends no credential of the client.
+
+```php
+$base = new LumoAuth(orgId: 'acme-corp');
+$t = $base->agents->attest('agt_0123456789abcdef', $oidcToken, scopes: ['orders:read']);
+// ['access_token' => '…', 'token_type' => 'Bearer', 'expires_in' => 900, 'scope' => 'orders:read', 'identity' => [...]]
+```
+
+LumoAuth accepts each OIDC token once, so fetch a new one from the platform for every
+call. `scopes` asks for fewer values than the agent's capabilities. A refused token
+throws `LumoAuthAuthenticationError` with the code `attestation_rejected`.
+
 **Ask before acting.** `ask()` returns the decision with a reason and an audit ID.
 `isAllowed()` returns only the `bool`.
 
@@ -687,9 +702,40 @@ The subject must still be active. A deactivated or blocked user, or a suspended 
 gets `invalid_grant`. JIT tokens, logout tokens and other special-purpose tokens are
 never accepted as the subject or the actor.
 
-**Consent helpers.** `delegation->consentUrl()` builds an authorization URL with
-`prompt=consent` and `access_type=offline`. `exchangeCode()`, `refreshUserToken()` and
-`revoke()` call the matching `auth` methods.
+**Exchange as an application.** An agent that sends its own token as `actorToken` needs
+no client authentication. A confidential application (with token exchange turned on in
+its settings) passes `clientId` with `clientSecret`, sent as HTTP Basic, or in the form
+body with `clientAuthMethod: 'client_secret_post'`. A `private_key_jwt` application
+passes `clientAssertion` (a JWT that you sign with your own JWT library) instead.
+
+```php
+$token = $lumo->auth->tokenExchange(
+    subjectToken: $userAccessToken,
+    resource: 'https://api.example.com',
+    clientId: 'client_…',
+    clientSecret: getenv('LUMOAUTH_CLIENT_SECRET'),
+);
+```
+
+**Consent helpers.** The person consents to an application of your organization, never to
+the agent. Pass the application's client ID and one of its registered redirect URIs:
+
+```php
+$verifier = rtrim(strtr(base64_encode(random_bytes(48)), '+/', '-_'), '=');
+$challenge = rtrim(strtr(base64_encode(hash('sha256', $verifier, true)), '+/', '-_'), '=');
+$url = $lumo->delegation->consentUrl('client_…', 'https://app.example.com/callback',
+    ['openid', 'documents:read', 'offline_access'], $state, codeChallenge: $challenge);
+
+// On the callback: the application redeems the code (never the agent).
+$tokens = $lumo->delegation->exchangeCode($code, 'https://app.example.com/callback',
+    'client_…', getenv('APP_CLIENT_SECRET'), codeVerifier: $verifier);
+```
+
+Then exchange `$tokens['access_token']` with the agent's token (`delegation->exchange()`).
+`refreshUserToken()` and `revoke()` take the application's client ID and secret too:
+revoking the person's refresh token ends every delegated token of that grant. Without a
+`codeChallenge`, `consentUrl()` adds `prompt=consent` and `access_type=offline`, as in
+earlier releases.
 
 ### Tokens for MCP servers
 
@@ -903,8 +949,12 @@ Both helpers do the same three things:
 - **Rejected request.** The action does not run. The personal agent gets the response
   that LumoAuth gave. The helper sends its status, every header and its body, and it adds
   nothing.
-- **SDK error.** The action does not run, and nothing is relayed. The error goes to the
-  framework's error handler, so the personal agent gets a generic 500 answer.
+- **SDK error.** The action does not run, and nothing is relayed. LumoAuth could not be
+  reached, the protocol is switched off for the organization (LumoAuth answers 404), or
+  LumoAuth rejected your own application. The personal agent gets `503` with
+  `{"error": "temporarily_unavailable", "error_description": "Requests from personal
+  agents cannot be verified right now."}` and `Cache-Control: no-store`. The cause is
+  logged as a warning (Symfony: the `logger` service; Laravel: the application log).
 
 The helpers send the full path of the request, exactly as the client sent it. This
 includes the prefix when the application runs under a path prefix. The helpers never read
@@ -993,7 +1043,9 @@ An SDK error is never relayed. `verifyRequest()` throws when LumoAuth cannot be 
 and when LumoAuth rejects your own application with 401, 403, 404 or 429. It also throws
 `LumoAuthError` for a 200 answer that is neither a verified result nor a complete
 rejection. Such an answer is never returned as verified. In each case, answer the
-personal agent with a 5xx status, and keep the error message out of the response.
+personal agent with `PoppyGuard::UNAVAILABLE_STATUS` (503) and
+`PoppyGuard::UNAVAILABLE_BODY`, as the framework helpers do, and keep the error message
+out of the response.
 
 **Look up or end a Session.** Sometimes you must know the state of a Session when the
 personal agent sent no request. The main case is a browser that joined the Session.
@@ -1042,7 +1094,10 @@ $response = $aauth->signedRequest('GET', 'https://rs.example/docs', $grant['acce
 ```
 
 - `requestAuthorization()` asks for an access token for a resource. When the user must
-  consent first, it returns `authorization_required`, `auth_url` and `request_token`.
+  consent first, LumoAuth answers with a request token and the consent address instead
+  of a token. The method then returns that answer with `authorization_required` true and
+  `auth_url` (the consent address). A 401 means that LumoAuth refused the agent token or
+  the signature: it throws `LumoAuthAuthenticationError`.
 - `exchangeCode()` redeems the consent code. The redirect URI must match exactly.
 - `refresh($refreshToken, $resourceToken, $agentJwt)` needs a fresh resource token every time.
 - `signedRequest()` sends the bearer token and a signature that covers it. It returns
@@ -1106,18 +1161,27 @@ LumoAuthError                         LUMOAUTH_ERROR
 │   ├── LumoAuthPermissionDeniedError PERMISSION_DENIED     403: not allowed; $requiredScopes
 │   ├── LumoAuthNotFoundError         NOT_FOUND      404
 │   └── LumoAuthRateLimitError        RATE_LIMITED   429; $retryAfter in seconds
+│       └── LumoAuthBudgetExceededError BUDGET_EXCEEDED  429 with the body code budget_exceeded
 ├── LumoAuthValidationError           VALIDATION_ERROR  bad input, caught before the request; $issues
 ├── LumoAuthConfigError               CONFIG_ERROR   missing orgId, missing ext-sodium, …
 ├── LumoAuthNetworkError              NETWORK_ERROR  no response (DNS, TLS, timeout)
 ├── LumoAuthApprovalDeniedError       APPROVAL_DENIED
 ├── LumoAuthApprovalTimeoutError      APPROVAL_TIMEOUT
-├── LumoAuthApprovalNotDeliveredError APPROVAL_NOT_DELIVERED  no push prompt was sent; $reason, $taskId
-└── LumoAuthBudgetExceededError       BUDGET_EXCEEDED
+└── LumoAuthApprovalNotDeliveredError APPROVAL_NOT_DELIVERED  no push prompt was sent; $reason, $taskId
 ```
 
-`LumoAuthApprovalDeniedError`, `LumoAuthApprovalTimeoutError` and
-`LumoAuthBudgetExceededError` exist so that the taxonomy matches the other SDKs. The PHP
-SDK does not throw them. `approvals->require()` returns the status instead.
+The SDK never retries a request by itself: a 429 throws at once. `$retryAfter` comes from
+the `Retry-After` header, as a number of seconds or as an HTTP date (then the seconds until
+that date). It is `null` when the answer has no such header.
+
+A 429 whose body code is `budget_exceeded` throws `LumoAuthBudgetExceededError`: a limit
+of the agent's budget is reached. `$retryAfter` is the number of seconds until the spent
+window starts again. The class extends `LumoAuthRateLimitError`, so a `catch` for the
+rate-limit error catches it too.
+
+`LumoAuthApprovalDeniedError` and `LumoAuthApprovalTimeoutError` exist so that the
+taxonomy matches the other SDKs. The PHP SDK does not throw them.
+`approvals->require()` returns the status instead.
 `approvals` throws `LumoAuthApprovalNotDeliveredError` when LumoAuth sent no push prompt.
 See [Human approvals](#human-approvals).
 
@@ -1193,6 +1257,7 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `me()` | Identity, capabilities and workspace | agent credential or user token (`authz:read` for capabilities) |
 | `info()`, `capabilities()`, `budget()` | Userinfo, capability names, budget policy | agent credential |
 | `register($name, $clientId, $description, $capabilities, $jwksUri)` | Registers an agent | user token with `admin:agents:write` |
+| `attest($agentId, $attestationToken, $scopes = null)` | Workload attestation: exchanges the workload's OIDC token for an access token of the agent | none (the OIDC token is the proof) |
 | `authorizeMcpTool($serverId, $tool)` | The agent's decision for one MCP tool, as `AgentMcpToolDecision` | agent credential |
 
 **`$lumo->approvals`** (org, agent credential)
@@ -1220,14 +1285,16 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | Method | What it does |
 |---|---|
 | `authorizationUrl(…)` | Builds the URL for the authorization code flow |
-| `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials(…)` | Token grants |
-| `tokenExchange(…)` | RFC 8693 token exchange |
+| `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials($clientId, $clientSecret, $scopes = null, $resource = null)` | Token grants. `$resource` (RFC 8707) becomes the token's `aud` |
+| `tokenExchange(…)` | RFC 8693 token exchange; `clientId` with `clientSecret` or `clientAssertion` authenticates an application |
 | `revoke($token, $hint, $clientId, $clientSecret)` | Revokes a token |
 | `userinfo($accessToken = null)` | The OpenID Connect userinfo |
 
 **`$lumo->delegation`**: `consentUrl()`, `exchangeCode()`, `refreshUserToken()`,
 `exchange()`, `revoke()`, and the static `parseActorChain()` and `subject()`.
-`Delegation::MAX_DELEGATION_DEPTH` is 3.
+`Delegation::MAX_DELEGATION_DEPTH` is 5: a chain holds at most five actors. A deeper
+exchange throws `LumoAuthApiError` with status 400, `errorCode` `invalid_request` and a
+message that starts with "Delegation chain too deep".
 
 **`$lumo->mcp`**
 
