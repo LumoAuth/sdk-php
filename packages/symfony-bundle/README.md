@@ -61,7 +61,8 @@ lumoauth:
 | `api_key` | `LUMOAUTH_API_KEY` | Organization API key, sent as `X-API-Key` |
 | `http_client` | `null` | Service ID of a PSR-18 client. When it is `null`, the SDK finds one. |
 | `user_identifier_claim` | `sub` | The userinfo claim that becomes the user identifier in Symfony |
-| `audience` | `LUMOAUTH_AUDIENCE` | The identifier of your API, such as `https://api.example.com`. When it is set, the access-token handler accepts only JWT access tokens whose `aud` names it. |
+| `audience` | `LUMOAUTH_AUDIENCE` | The identifier of your API, such as `https://api.example.com`. When it is set, the access-token handler verifies access tokens locally and accepts only those whose `aud` names it. |
+| `key_cache` | `cache.app` | The PSR-6 pool that keeps the organization's signing keys between requests (local verification). Used when the service exists; `null` turns it off. |
 | `permission_voter` | `true` | Registers `LumoAuthPermissionVoter` |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | Client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | Client secret of that application |
@@ -134,9 +135,13 @@ $asUser->permissions->check('document.edit');
 ## Accept bearer tokens from LumoAuth
 
 `LumoAuthAccessTokenHandler` works with the security component's `access_token`
-authenticator. For each request it calls the LumoAuth userinfo endpoint with the bearer
-token. It then returns a user badge whose identifier is the `sub` claim, or the claim set
-in `user_identifier_claim`.
+authenticator. Set `audience` to your API's identifier, the `resource` that clients ask
+tokens for: the handler then verifies each token locally, with no call to LumoAuth per
+request. It checks the signature against the organization's keys (kept in `cache.app`),
+`typ: at+jwt`, the issuer, `aud`, the expiry, test tokens, and for a DPoP-bound token the
+`DPoP` proof of the current request. Without `audience` it calls the LumoAuth userinfo
+endpoint with the token, which also accepts tokens for another API. It returns a user
+badge whose identifier is the `sub` claim, or the claim set in `user_identifier_claim`.
 
 ```yaml
 # config/packages/security.yaml
@@ -181,11 +186,18 @@ public function edit(string $id, #[CurrentUser] LumoAuthUser $user): JsonRespons
   `LumoAuthEntryPoint`. An invalid or expired token causes a `BadCredentialsException`,
   and Symfony answers 401 with `error="invalid_token"`. When LumoAuth cannot be reached,
   the request also fails with 401.
-- **Tokens for other APIs.** LumoAuth's userinfo endpoint also accepts an access token
-  that was issued for another API (`aud` names that API). Set `audience` to your API's
-  identifier, the `resource` that clients ask tokens for, to accept only tokens for your
-  API. Then only JWT access tokens are accepted, because an opaque token shows no
-  audience here.
+- **With `audience`.** Only JWT access tokens are accepted: set the access token format
+  of the clients' application to JWT. The badge then carries the token's claims (`sub`,
+  `scope`, `client_id`, …), not the profile from userinfo. A token is not checked for
+  revocation before it expires; introspect it (`$lumo->auth->introspect()`) where that
+  matters.
+- **DPoP-bound tokens.** The default header extractor reads `Authorization: Bearer` only.
+  For clients that send `Authorization: DPoP …`, define a service of
+  `Symfony\Component\Security\Http\AccessToken\HeaderAccessTokenExtractor` with the
+  arguments `'Authorization'` and `'DPoP'`, and list its id next to `header` in
+  `access_token.token_extractors`. The handler reads the method, the URL
+  and the `DPoP` header of the current request; behind a proxy, configure trusted proxies
+  so that the URL is the one that the client called.
 
 ## Verify requests from personal agents
 

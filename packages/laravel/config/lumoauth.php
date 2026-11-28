@@ -13,8 +13,10 @@ return [
     'api_key' => env('LUMOAUTH_API_KEY'),
     // The identifier of your API: the `resource` that clients ask access tokens for, such as
     // https://api.example.com. When it is set, the lumoauth.auth middleware and the lumoauth
-    // guard accept only JWT access tokens whose `aud` names it. Without it they also accept
-    // tokens that were issued for another API, because LumoAuth's userinfo endpoint does.
+    // guard verify access tokens locally (signature against the organization's keys, kept in
+    // Laravel's cache; at+jwt; issuer; expiry; the DPoP proof of a bound token) and accept only
+    // those whose `aud` names it. Without it LumoAuth's userinfo endpoint checks every token,
+    // and it also accepts tokens that were issued for another API.
     'audience' => env('LUMOAUTH_AUDIENCE'),
     // User model attribute that holds the user's LumoAuth user ID (the `sub` of
     // their LumoAuth tokens). The lumoauth.permission middleware checks that ID.

@@ -2,15 +2,16 @@
 
 The LumoAuth PHP SDK lets a PHP application ask [LumoAuth](https://lumoauth.dev) who may
 do what. It checks role-based permissions, relationships (Zanzibar) and attribute-based
-policies (ABAC). It also signs users in with OAuth 2.1, and it gives AI agents an
-identity with capabilities, human approvals, just-in-time (JIT) permissions and signed
-requests (AAuth).
+policies (ABAC). It signs users in with OAuth 2.1, also on devices without a browser and
+on another device (CIBA). It checks the tokens that your API receives, locally or by
+introspection. It gives AI agents an identity with capabilities, an agent client, human
+approvals, just-in-time (JIT) permissions, the token vault and signed requests (AAuth).
 
 This repository holds three Composer packages:
 
 | Package | Composer name | What it gives you |
 |---|---|---|
-| [`packages/lumoauth`](packages/lumoauth) | `lumoauth/lumoauth` | The core SDK: the `LumoAuth` client, request signing for AAuth, and the error classes. Works in any PHP 8.1+ application. |
+| [`packages/lumoauth`](packages/lumoauth) | `lumoauth/lumoauth` | The core SDK: the `LumoAuth` client, the `LumoAuthAgent` client, the token verifiers, the signers (client assertions, DPoP proofs, request objects), request signing for AAuth, and the error classes. Works in any PHP 8.1+ application. |
 | [`packages/symfony-bundle`](packages/symfony-bundle) | `lumoauth/symfony-bundle` | Symfony configuration, an autowired `LumoAuth` service, a token handler for the security component, and the `#[RequirePoppySession]` attribute. |
 | [`packages/laravel`](packages/laravel) | `lumoauth/laravel` | A Laravel service provider, the `LumoAuth` facade, and the `lumoauth.permission` and `lumoauth.poppy` route middleware. |
 
@@ -32,8 +33,14 @@ byte for byte.
   - [Check relationships (Zanzibar)](#check-relationships-zanzibar)
   - [Check attribute-based policies (ABAC)](#check-attribute-based-policies-abac)
   - [Sign users in](#sign-users-in)
+  - [Client authentication: secrets, keys and attestation](#client-authentication-secrets-keys-and-attestation)
+  - [Sign in on a device without a browser](#sign-in-on-a-device-without-a-browser)
+  - [Ask a person to approve a sign-in on another device (CIBA)](#ask-a-person-to-approve-a-sign-in-on-another-device-ciba)
+  - [Check the tokens that your API receives](#check-the-tokens-that-your-api-receives)
+  - [Register OAuth clients](#register-oauth-clients)
   - [Symfony and Laravel](#symfony-and-laravel)
   - [Agents](#agents)
+  - [Token vault: tokens for outside services](#token-vault-tokens-for-outside-services)
   - [Human approvals](#human-approvals)
   - [Just-in-time permissions](#just-in-time-permissions)
   - [Delegation and token exchange](#delegation-and-token-exchange)
@@ -53,7 +60,7 @@ byte for byte.
 
 | Package | Needs |
 |---|---|
-| `lumoauth/lumoauth` | PHP 8.1 or later, `ext-json`, and a PSR-18 HTTP client with PSR-17 factories (for example Guzzle). AAuth signing also needs `ext-sodium`. |
+| `lumoauth/lumoauth` | PHP 8.1 or later, `ext-json`, and a PSR-18 HTTP client with PSR-17 factories (for example Guzzle). EC and RSA keys (client assertions, DPoP, request objects, local token verification) need `ext-openssl`. AAuth signing and Ed25519 keys need `ext-sodium`. |
 | `lumoauth/symfony-bundle` | Symfony 6.4 or 7 |
 | `lumoauth/laravel` | Laravel 11 or 12, which need PHP 8.2 or later |
 
@@ -94,18 +101,19 @@ if ($lumo->permissions->check('document.edit')) {
 }
 ```
 
-An AI agent signs in with its own client credentials and then uses its token:
+An AI agent uses `LumoAuthAgent`. It gets the agent's token with its own client
+credentials, renews it before it expires, and sends it on every call:
 
 ```php
-$tokens = (new LumoAuth(orgId: 'acme-corp'))->auth->clientCredentials(
-    getenv('AGENT_CLIENT_ID'),
-    getenv('AGENT_CLIENT_SECRET'),
+use LumoAuth\LumoAuthAgent;
+
+$agent = new LumoAuthAgent(
+    clientId: getenv('AGENT_CLIENT_ID'),          // agt_…
+    clientSecret: getenv('AGENT_CLIENT_SECRET'),
+    orgId: 'acme-corp',
 );
 
-$agent = new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => $tokens['access_token']);
-
-$decision = $agent->agents->ask('email:send', ['to' => 'cfo@acme.com']);
-if ($decision['allowed'] ?? false) {
+if ($agent->isAllowed('email:send', ['to' => 'cfo@acme.com'])) {
     // send the email
 }
 ```
@@ -130,7 +138,7 @@ you use determines which calls you can make:
 | Organization API key (`lmk_…`) | `apiKey:` or `LUMOAUTH_API_KEY`. The SDK sends it in the `X-API-Key` header. | The permission checks, the Zanzibar checks and the generated admin API. A check without a subject is about the user who created the key. API keys are not accepted on the ABAC, agent, approval or JIT calls. |
 | User access token | `tokenProvider:`. The SDK sends it as `Authorization: Bearer`. | Calls made for the signed-in user. Some calls need a scope; see the next table. |
 | Agent credential | `tokenProvider:` returning either the agent's access token from the client credentials grant, or an agent API key (`agk_…`). It is sent as `Authorization: Bearer`. | The agent calls (`agents`, `approvals`, `jit`), permission checks and Zanzibar checks. The agent's capabilities determine what it may do. |
-| Application credentials | `clientId:` and `clientSecret:`, or `LUMOAUTH_CLIENT_ID` and `LUMOAUTH_CLIENT_SECRET`. The SDK sends them with HTTP Basic. | Only the `poppy` calls. The application needs the `poppy:verify` scope. See [Verify requests from personal agents](#verify-requests-from-personal-agents). |
+| Application credentials | `clientId:` and `clientSecret:`, or `LUMOAUTH_CLIENT_ID` and `LUMOAUTH_CLIENT_SECRET`. The SDK sends them with HTTP Basic. A `ClientAuth` value passed to one call wins over them. | The `poppy` calls (the application needs the `poppy:verify` scope; see [Verify requests from personal agents](#verify-requests-from-personal-agents)), and the `auth` calls that authenticate an application: device authorization, pushed authorization requests, CIBA and introspection. Without a secret the application is a public client, which sends its client ID only. |
 
 When the client has both an API key and a token, the token from `tokenProvider` wins. The
 `poppy` calls send only the application credentials, never the API key or the token.
@@ -449,7 +457,274 @@ $claims = $lumo->auth->userinfo($accessToken);   // with an explicit token
 ```
 
 The token calls authenticate with the client ID and secret in the form body. They never
-send the client's API key or default token.
+send the client's API key or default token. An application with a key instead of a
+secret passes `clientAuth:` to `exchangeCode()`, `refreshToken()` and
+`clientCredentials()` (see
+[Client authentication](#client-authentication-secrets-keys-and-attestation)).
+
+**Pushed authorization requests (PAR).** With PAR the application sends the parameters
+of the sign-in to LumoAuth first, from its server. The browser then gets an address with
+only `client_id` and `request_uri`, so no parameter can be read or changed on the way. An
+application with **Require PAR** or a FAPI profile must sign in this way; LumoAuth refuses
+a plain authorization request for it with `invalid_request`.
+
+```php
+use LumoAuth\OAuth\ClientAuth;
+
+$clientAuth = ClientAuth::secretBasic('client_…', getenv('LUMOAUTH_CLIENT_SECRET'));
+$pushed = $lumo->auth->pushAuthorizationRequest([
+    'redirect_uri' => 'https://app.example.com/callback',
+    'scope' => 'openid profile email',
+    'state' => $state,
+    'code_challenge' => $challenge,
+    'code_challenge_method' => 'S256',
+], $clientAuth);                                     // response_type defaults to code
+
+header('Location: ' . $lumo->auth->authorizationUrlForPushedRequest('client_…', $pushed));
+// The callback is the same as above: check the state, then exchangeCode().
+```
+
+The `request_uri` works once and for `$pushed->expiresIn` seconds. Pass `dpop:` (a
+`DpopProofSigner`) to bind the code to a DPoP key; redeem it with the same signer.
+
+**Signed request objects (JAR) and signed responses (JARM).** A FAPI 2 application signs
+its authorization parameters as a request object (RFC 9101) and asks for the answer as a
+signed JWT (`response_mode=jwt`). Register the public key on the application, with an RS,
+PS or ES algorithm.
+
+```php
+use LumoAuth\Jose\SigningKey;
+
+$key = SigningKey::fromPem(file_get_contents('/run/secrets/app-key.pem'), 'PS256', kid: 'app-2026-11');
+$requestObject = $lumo->auth->createRequestObject([
+    'redirect_uri' => 'https://app.example.com/callback',
+    'scope' => 'openid profile',
+    'state' => $state,
+    'code_challenge' => $challenge,
+    'code_challenge_method' => 'S256',
+    'response_mode' => 'jwt',
+], $key, clientId: 'client_…');
+$pushed = $lumo->auth->pushAuthorizationRequest(['request' => $requestObject], $clientAuth);
+
+// On the callback, LumoAuth sends one parameter, `response`: check it before you use the code.
+$params = $lumo->auth->verifyAuthorizationResponse($_GET['response'], 'client_…', expectedState: $state);
+$tokens = $lumo->auth->exchangeCode($params['code'], 'https://app.example.com/callback', 'client_…', codeVerifier: $verifier, clientAuth: $clientAuth);
+```
+
+The request object has the header `typ: oauth-authz-req+jwt` and the claims `iss` (the
+client ID), `aud` (the issuer), `iat`, `nbf`, `exp` (5 minutes by default, at most 10)
+and a random `jti`. `verifyAuthorizationResponse()` checks the signature against the
+organization's keys (from its discovery document), `iss`, `aud` (your client ID), `exp`
+and the state, and refuses `alg: none`. It returns the response parameters: `code`,
+`state` and `iss`, or `error` and `error_description`. A refused response throws
+`LumoAuthTokenError` with the code `RESPONSE_INVALID`.
+
+### Client authentication: secrets, keys and attestation
+
+The calls that authenticate an application take a `ClientAuth`. Without one they use the
+client ID and secret of the `LumoAuth` client (HTTP Basic), or the client ID alone (a
+public client). Each request uses exactly one method.
+
+```php
+use LumoAuth\OAuth\ClientAssertionSigner;
+use LumoAuth\OAuth\ClientAuth;
+
+ClientAuth::none('client_…');                       // a public client: client_id only
+ClientAuth::secretBasic('client_…', $secret);       // HTTP Basic
+ClientAuth::secretPost('client_…', $secret);        // client_id and client_secret in the body
+ClientAuth::privateKeyJwt('client_…', ClientAssertionSigner::fromPem($pem, kid: 'app-key-1'));
+ClientAuth::clientAssertion('client_…', $assertionThatYouSigned);
+ClientAuth::attestation('client_…', $attestationJwt, $instanceKey);
+```
+
+**Keys instead of secrets (`private_key_jwt`).** `ClientAssertionSigner` signs a new
+client assertion (RFC 7523) for every request: header `typ: client-authentication+jwt`
+and `kid`, claims `iss` = `sub` = the client ID, `aud` = the organization's issuer alone,
+`iat`, `exp` (60 seconds by default, at most 10 minutes) and a random `jti`. LumoAuth
+accepts each assertion once, so the SDK signs a new one also when it retries a request
+for a DPoP nonce. Algorithms: ES256, ES384, ES512, EdDSA, RS256 to RS512 and PS256 to
+PS512.
+
+```php
+$signer = ClientAssertionSigner::generate('ES256', kid: 'app-2026-11');
+file_put_contents('/run/secrets/app-key.pem', $signer->toPem());   // keep it secret
+$jwks = $signer->jwks();                                            // register this on the application or agent
+```
+
+`SigningKey` (namespace `LumoAuth\Jose`) is the key itself: `SigningKey::fromPem()`,
+`SigningKey::generate()`, `publicJwk()`, `jwks()`, `thumbprint()` and `toPem()`. EC and RSA
+keys use `ext-openssl`, Ed25519 keys `ext-sodium`.
+
+**Attestation-based client authentication.** A mobile or agent instance that holds an
+attestation from its attester sends two headers: the attestation, and a proof of
+possession that it signs with its instance key. `ClientAuth::attestation()` sends both on
+the token, PAR, device, CIBA and introspection calls, with a new proof per request, and
+`client_id` in the body. The proof has the header `typ: oauth-client-attestation-pop+jwt`
+and the claims `iss` (the client ID), `aud` (the issuer), `jti`, `iat`, `exp` and
+`challenge` when you pass one. `$lumo->auth->clientAttestationHeaders($attestation,
+$instanceKey, $challenge)` returns the two headers for a call that you make yourself.
+The application needs attestation-based authentication turned on, with the attester's
+issuer and key set.
+
+**DPoP.** `DpopProofSigner` (namespace `LumoAuth\Dpop`) holds one key (ES256 by default)
+and signs RFC 9449 proofs: `typ: dpop+jwt`, the public `jwk`, and the claims `jti`, `htm`,
+`htu`, `iat`, `ath` (with a token) and `nonce`. It remembers the `DPoP-Nonce` of each
+origin. The calls that take `dpop:` (`clientCredentials()`, `exchangeCode()`,
+`refreshToken()`, `tokenExchange()`, `pushAuthorizationRequest()`, the polling calls)
+send a proof, and LumoAuth binds the tokens to the key (`cnf.jkt`, `token_type: DPoP`).
+An answer that asks for a nonce (`use_dpop_nonce`) is retried once with it. Send a bound
+token with `$dpop->headers('GET', $url, $accessToken)`.
+
+### Sign in on a device without a browser
+
+The device authorization grant (RFC 8628) signs a person in to a command-line tool, a TV
+or an agent on a host without a browser. The program shows a code, the person enters it
+on their phone or computer, and the program polls for the tokens. The application needs
+the device code grant.
+
+```php
+use LumoAuth\Error\LumoAuthApprovalDeniedError;
+use LumoAuth\Error\LumoAuthApprovalTimeoutError;
+use LumoAuth\OAuth\ClientAuth;
+
+$cli = ClientAuth::none('client_…');        // a public client; a confidential one authenticates
+$device = $lumo->auth->deviceAuthorization(['openid', 'profile', 'offline_access'], clientAuth: $cli);
+echo "Open {$device->verificationUri} and enter {$device->userCode}\n";
+// or show a QR code of $device->verificationUriComplete
+
+try {
+    $tokens = $lumo->auth->pollDeviceToken($device, clientAuth: $cli);
+} catch (LumoAuthApprovalDeniedError) {
+    exit("You denied the sign-in.\n");
+} catch (LumoAuthApprovalTimeoutError) {
+    exit("The code expired. Run the command again.\n");
+}
+```
+
+`pollDeviceToken()` waits `interval` seconds (5 by default) before every request. When
+LumoAuth answers `slow_down`, it adds 5 seconds. It keeps going on
+`authorization_pending` and stops at the end of `expires_in` (or `timeout:`). `access_denied` throws
+`LumoAuthApprovalDeniedError`; `expired_token` and the deadline throw
+`LumoAuthApprovalTimeoutError`. Pass `cancelled: fn (): bool => …` to stop earlier.
+`resource:` (RFC 8707) names the API that the token is for.
+
+### Ask a person to approve a sign-in on another device (CIBA)
+
+With OpenID CIBA an application asks LumoAuth to authenticate a person on their own
+device, for example a call centre that signs a caller in. LumoAuth sends the person a push
+prompt in the LumoAuth app, or an e-mail with a link to **Sign-in requests**, where they
+approve or deny. The application polls for the tokens. It must be a confidential
+application with CIBA turned on.
+
+```php
+$request = $lumo->auth->backchannelAuthorize(
+    ['openid', 'profile'],
+    loginHint: 'maya@example.com',      // or idTokenHint: / loginHintToken:, exactly one
+    bindingMessage: 'Order 4821',        // shown to the person; say it on the phone too
+    requestedExpiry: 300,
+    clientAuth: $clientAuth,
+);
+$tokens = $lumo->auth->pollBackchannelToken($request, clientAuth: $clientAuth);
+```
+
+Polling follows the same rules as the device flow, with the grant type
+`urn:openid:params:grant-type:ciba`, and throws the same two errors.
+
+### Check the tokens that your API receives
+
+**Verify access tokens locally.** `AccessTokenVerifier` checks a LumoAuth `at+jwt` access
+token without a call to LumoAuth per request. It checks the signature against the
+organization's keys, which it finds through the discovery document and caches. It checks
+`typ`, `iss`, `aud` (your API's resource URI), and `exp` and `nbf` with 60 seconds of
+leeway. It refuses test tokens (`token_use=test`). For a DPoP-bound token (`cnf.jkt`) it checks the request's DPoP proof:
+the key, `htm`, `htu`, `iat`, `ath`, the nonce when you issue one, and that its `jti` was
+not used before.
+
+```php
+use LumoAuth\Error\LumoAuthTokenError;
+use LumoAuth\Verify\AccessTokenVerifier;
+use LumoAuth\Verify\DpopRequest;
+
+$verifier = AccessTokenVerifier::forClient($lumo, 'https://api.example.com');
+try {
+    $claims = $verifier->verify($token, new DpopRequest($method, $publicUrl, $dpopHeader, $scheme));
+} catch (LumoAuthTokenError $e) {
+    header('WWW-Authenticate: ' . $e->challenge());   // Bearer … or DPoP …, error="invalid_token"
+    http_response_code(401);
+    exit;
+}
+$claims->sub;                          // the user, or agent_agt_… for an agent
+$claims->hasScope('orders:read');      // scopes compare exactly
+$claims->hasCapability('invoices:read');   // agent capabilities match as LumoAuth matches them
+```
+
+`$e->errorCode` says why a token was refused: `TOKEN_EXPIRED`, `TOKEN_WRONG_AUDIENCE`,
+`TOKEN_WRONG_ISSUER`, `TOKEN_BAD_SIGNATURE`, `TOKEN_TEST_TOKEN`, `DPOP_REQUIRED`,
+`DPOP_REPLAYED`, … `TOKEN_KEYS_UNAVAILABLE` means that the keys could not be read (answer
+503, not 401). Pass `requireDpop: true` for a resource that accepts only bound tokens.
+Under PHP-FPM every request builds its verifier anew, so pass a key store that outlives
+the request: `keyStore: new Psr16KeySetStore($cache)` (any PSR-16 cache) or
+`new Psr6KeySetStore($pool)` (any PSR-6 pool). The default `InMemoryReplayCache` for DPoP
+proofs lives in one process; with several processes, implement `ReplayCache` over a shared
+store. A token is not checked for revocation before it expires: introspect it where that
+matters.
+
+**Introspection.** `introspect()` asks LumoAuth about any token (RFC 7662), also an
+opaque one. An inactive token is an answer, not an error: expired, revoked, unknown, or a
+token that was issued to another application and not for an API in your audience. A
+public client cannot introspect.
+
+```php
+$answer = $lumo->auth->introspect($token, 'access_token', $clientAuth);
+if ($answer['active']) {
+    // $answer['sub'], $answer['scope'], $answer['client_id'], $answer['exp'], …
+}
+```
+
+**JIT tokens.** An agent that got a just-in-time approval sends its JIT token next to its
+access token. `JitTokenVerifier` checks it locally: `typ: JWT`, an RS, PS or ES signature
+by the organization's key, `iss`, `aud` (the organization slug), `jit: true`, `exp`, and
+the approval in `permissions.authorization_details`. With `caller:` (the verified access
+token of the same request) the approval must belong to the caller: the same `sub`, and
+the same agent (the token's `act.sub`, or its `sub`).
+
+```php
+use LumoAuth\Verify\JitTokenVerifier;
+
+$approval = JitTokenVerifier::forClient($lumo)->verify($jitToken, caller: $claims);
+if (!$approval->covers('payment_initiation', actions: ['refund'], identifier: 'INV-1001')) {
+    // 403: ask for an approval of this refund
+}
+```
+
+A refusal throws `LumoAuthTokenError` with `JIT_TOKEN_INVALID` or
+`JIT_TOKEN_NOT_FOR_CALLER`. A JIT token can be used until it expires; it is not checked
+for revocation.
+
+The SDK does not verify transaction tokens (`txn_token+jwt`): LumoAuth describes how an
+agent obtains one, not how a service verifies it.
+
+### Register OAuth clients
+
+Dynamic client registration (RFC 7591) lets an MCP client, an agent or a tool register
+itself. Registration is an organization setting. With an initial access token, pass it;
+without one the SDK sends the client's API key when it has one (with the
+`admin:clients:register` scope), and else no credential (open registration).
+
+```php
+$registered = $lumo->auth->registerClient([
+    'client_name' => 'Desk tool',
+    'redirect_uris' => ['http://127.0.0.1:8765/callback'],
+    'application_type' => 'native',
+    'grant_types' => ['authorization_code', 'refresh_token'],
+], initialAccessToken: getenv('LUMOAUTH_INITIAL_ACCESS_TOKEN') ?: null);
+// client_id, client_secret (confidential clients), registration_access_token, registration_client_uri
+
+$stored = $lumo->auth->getClientConfiguration($registered['client_id'], $registered['registration_access_token']);
+```
+
+LumoAuth shows the client secret and the registration access token once: store them like
+passwords. The configuration that `getClientConfiguration()` returns holds neither.
 
 ### Symfony and Laravel
 
@@ -458,11 +733,18 @@ integration with each framework's security layer.
 
 - **Symfony:** the bundle registers `LumoAuth\LumoAuth` for autowiring. It also provides
   `LumoAuthAccessTokenHandler`, which turns a LumoAuth bearer token into a Symfony user.
+  With `audience` set to your API's identifier it verifies tokens locally (also their
+  DPoP proofs) and keeps the keys in `cache.app`.
   See [`packages/symfony-bundle`](packages/symfony-bundle/README.md).
 - **Laravel:** the service provider registers `LumoAuth\LumoAuth` as a singleton, adds
   the `LumoAuth` facade and adds the `lumoauth.permission` middleware. The middleware
   checks the signed-in user's LumoAuth user ID, which it reads from a model attribute that
-  you configure. See [`packages/laravel`](packages/laravel/README.md).
+  you configure. The `lumoauth.auth` middleware accepts LumoAuth access tokens; with
+  `LUMOAUTH_AUDIENCE` it verifies them locally (also their DPoP proofs) and keeps the keys
+  in Laravel's cache. See [`packages/laravel`](packages/laravel/README.md).
+
+Neither package builds sign-in addresses (they protect APIs), so neither has a PAR switch:
+call `pushAuthorizationRequest()` in your own sign-in route.
 
 Both packages also protect the routes that personal agents call: Symfony with the
 `#[RequirePoppySession]` attribute, and Laravel with the `lumoauth.poppy` middleware. See
@@ -471,28 +753,41 @@ Both packages also protect the routes that personal agents call: Symfony with th
 ### Agents
 
 An agent is a non-human client, such as an AI assistant, that acts with its own identity
-and capabilities. The PHP SDK has no separate agent class. You create a `LumoAuth` client
-whose `tokenProvider` returns the agent's token.
+and capabilities.
 
-**Get a token.** An agent with a client ID and secret uses the client credentials grant.
-The token expires, so request a new one before `expires_in` runs out:
+**The agent client.** `LumoAuthAgent` gets the agent's access token with the client
+credentials grant and renews it 60 seconds before it expires. It sends the token on every
+call of its namespaces: `agents`, `jit`, `approvals`, `delegation`, and `$agent->lumo`
+for the rest. An agent with the **Private key JWT** identity type passes its key instead of a
+secret, and `dpop: true` binds every token to a new key (or pass a `DpopProofSigner`).
 
 ```php
-$base = new LumoAuth(orgId: 'acme-corp');
-$cache = ['token' => null, 'until' => 0];
+use LumoAuth\LumoAuthAgent;
 
-$agent = new LumoAuth(orgId: 'acme-corp', tokenProvider: function () use ($base, &$cache): string {
-    if ($cache['token'] === null || time() >= $cache['until'] - 30) {
-        $t = $base->auth->clientCredentials(getenv('AGENT_CLIENT_ID'), getenv('AGENT_CLIENT_SECRET'));
-        $cache = ['token' => $t['access_token'], 'until' => time() + (int) ($t['expires_in'] ?? 300)];
-    }
+$agent = new LumoAuthAgent(
+    clientId: 'agt_0123456789abcdef',
+    privateKey: file_get_contents('/run/secrets/agent.pem'),   // or clientSecret: …
+    keyId: 'agent-2026-11',
+    dpop: true,
+    orgId: 'acme-corp',
+);
 
-    return $cache['token'];
-});
+$agent->ask('invoices:read', ['invoice' => 'INV-1001']);
+$agent->hasCapability('invoices:read');   // a local check of the registration, matched as LumoAuth does
+$agent->budget();                         // limits, usage and `exhausted`
+$agent->reportUsage(tokens: 1530, costUsd: 0.0042);
+$mcp = $agent->getMcpToken('https://mcp.example.com/mcp');            // DPoP-bound when dpop is on
+$headers = $agent->dpopHeaders('POST', 'https://mcp.example.com/mcp', $mcp['access_token']);
 ```
 
-An agent API key (`agk_…`) does not expire in this way. Return it from the provider:
-`tokenProvider: fn () => getenv('LUMOAUTH_AGENT_KEY')`.
+The arguments fall back to `AGENT_CLIENT_ID`, `AGENT_CLIENT_SECRET`, `AGENT_PRIVATE_KEY`
+(PEM), `AGENT_KEY_ID`, `LUMOAUTH_URL`, `LUMOAUTH_ORG_ID` and `LUMOAUTH_CUSTOM_DOMAIN`. The
+token lives in the object: under PHP-FPM each request gets a new token, and in a worker
+or a long-running process the token is reused until it expires.
+
+An agent API key (`agk_…`) does not expire in this way. Give it to a `LumoAuth` client:
+`new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => getenv('LUMOAUTH_AGENT_KEY'))`.
+A `LumoAuth` client with your own `tokenProvider` works for any agent token, too.
 
 **Get a token with workload attestation.** An agent with the **Workload** identity type
 has no secret. Its runtime (GitHub Actions, AWS, Azure, Google Cloud, Kubernetes or
@@ -506,14 +801,16 @@ $t = $base->agents->attest('agt_0123456789abcdef', $oidcToken, scopes: ['orders:
 ```
 
 LumoAuth accepts each OIDC token once, so fetch a new one from the platform for every
-call. `scopes` asks for fewer values than the agent's capabilities. A refused token
-throws `LumoAuthAuthenticationError` with the code `attestation_rejected`.
+call. `scopes` asks for fewer values than the agent's capabilities. `dpop:` (a
+`DpopProofSigner`) binds the token to a key. A refused token throws
+`LumoAuthAuthenticationError` with the code `attestation_rejected`.
 
 **Ask before acting.** `ask()` returns the decision with a reason and an audit ID.
-`isAllowed()` returns only the `bool`.
+`isAllowed()` returns only the `bool`. Pass the W3C `traceparent` of your span as the
+third argument: LumoAuth then writes its trace ID on the audit entries of the decision.
 
 ```php
-$decision = $agent->agents->ask('email:send', ['to' => 'cfo@acme.com']);
+$decision = $agent->agents->ask('email:send', ['to' => 'cfo@acme.com'], traceparent: $traceparent);
 // ['allowed' => true, 'action' => 'email:send', 'reason' => '…', 'decided_by' => 'capability', 'audit_id' => '…']
 
 if (!$agent->agents->isAllowed('records:delete')) {
@@ -549,6 +846,34 @@ $created = $admin->agents->register(
     capabilities: ['invoices:read', 'invoices:send'],
 );
 ```
+
+### Token vault: tokens for outside services
+
+An agent that calls an outside API (GitHub, Google, Slack, …) for a person gets the token
+from the LumoAuth token vault: the person linked their account once, and allowed this
+agent to use it. The agent never sees a refresh token.
+
+```php
+$connections = $agent->listConnections();   // connection_id, provider, user_delegated, machine_grant_status, …
+$github = $agent->getConnectionToken('conn_…', userId: 'maya@example.com');
+// ['access_token' => '…', 'token_type' => 'Bearer', 'expires_at' => '…', 'scopes' => ['repo']]
+```
+
+Without `userId` the agent gets the connection's own (machine) token. Use the token at
+once, never log it, and ask again when it expires. The refusals are typed:
+
+| Class | Code | Meaning |
+|---|---|---|
+| `LumoAuthNotFoundError` | `grant_not_found` | Nobody linked an account, or the person is unknown |
+| `LumoAuthNotFoundError` | `connection_not_found` | No such connection |
+| `LumoAuthPermissionDeniedError` | `agent_not_allowed` | The connection does not allow this agent |
+| `LumoAuthPermissionDeniedError` | `delegation_not_allowed` | The person did not allow this agent on their account |
+| `LumoAuthPermissionDeniedError` | `delegation_not_permitted` | The agent may not act for users |
+| `LumoAuthPermissionDeniedError` | `insufficient_scope` | The token was narrowed with a scope |
+| `LumoAuthApiError` (409) | `grant_revoked`, `grant_expired`, `refresh_failed` | The linked account must be linked again |
+
+The calls need the agent's own token, which `LumoAuthAgent` sends. They are also on
+`$lumo->agents`.
 
 ### Human approvals
 
@@ -706,7 +1031,8 @@ never accepted as the subject or the actor.
 no client authentication. A confidential application (with token exchange turned on in
 its settings) passes `clientId` with `clientSecret`, sent as HTTP Basic, or in the form
 body with `clientAuthMethod: 'client_secret_post'`. A `private_key_jwt` application
-passes `clientAssertion` (a JWT that you sign with your own JWT library) instead.
+passes `clientAuth: ClientAuth::privateKeyJwt('client_…', $signer)`, which signs a new
+assertion per request, or `clientAssertion` (a JWT that you signed yourself).
 
 ```php
 $token = $lumo->auth->tokenExchange(
@@ -754,8 +1080,10 @@ the token was issued for it. The method also sends the URL as `audience`, which 
 ignores.
 
 The token names exactly one MCP server, and it works only at that server. LumoAuth's own
-API rejects it. When the MCP server requires DPoP, use a DPoP-bound exchange instead.
-`getToken()` does not send a DPoP proof.
+API rejects it. When the MCP server requires DPoP, use `mcp->exchange($serverId, $token,
+$dpop)` (or `LumoAuthAgent::getMcpToken()` with `dpop` on): the exchange carries a proof,
+LumoAuth answers `token_type: DPoP`, and `$dpop->headers($method, $url, $token)` signs
+each request to the MCP server. `getToken()` sends no DPoP proof.
 
 The method checks the server ID before it sends anything. When the ID is not an absolute
 `http` or `https` URL, or when it has a fragment, the method throws
@@ -1161,27 +1489,35 @@ LumoAuthError                         LUMOAUTH_ERROR
 │   ├── LumoAuthPermissionDeniedError PERMISSION_DENIED     403: not allowed; $requiredScopes
 │   ├── LumoAuthNotFoundError         NOT_FOUND      404
 │   └── LumoAuthRateLimitError        RATE_LIMITED   429; $retryAfter in seconds
-│       └── LumoAuthBudgetExceededError BUDGET_EXCEEDED  429 with the body code budget_exceeded
+│       └── LumoAuthBudgetExceededError BUDGET_EXCEEDED  the body code budget_exceeded (LumoAuth sends it with 429)
 ├── LumoAuthValidationError           VALIDATION_ERROR  bad input, caught before the request; $issues
 ├── LumoAuthConfigError               CONFIG_ERROR   missing orgId, missing ext-sodium, …
 ├── LumoAuthNetworkError              NETWORK_ERROR  no response (DNS, TLS, timeout)
-├── LumoAuthApprovalDeniedError       APPROVAL_DENIED
-├── LumoAuthApprovalTimeoutError      APPROVAL_TIMEOUT
-└── LumoAuthApprovalNotDeliveredError APPROVAL_NOT_DELIVERED  no push prompt was sent; $reason, $taskId
+├── LumoAuthApprovalDeniedError       APPROVAL_DENIED   the person denied a device or CIBA sign-in
+├── LumoAuthApprovalTimeoutError      APPROVAL_TIMEOUT  a device or CIBA sign-in expired or was not approved in time
+├── LumoAuthApprovalNotDeliveredError APPROVAL_NOT_DELIVERED  no push prompt was sent; $reason, $taskId
+└── LumoAuthTokenError                TOKEN_…, DPOP_…, JIT_TOKEN_…, RESPONSE_INVALID  a token checked locally was refused; challenge()
 ```
+
+The class of an OAuth refusal follows its error code, whatever the status:
+`invalid_client` is `LumoAuthAuthenticationError` (LumoAuth answers 401, older servers
+400), and `unauthorized_client` and `access_denied` are `LumoAuthPermissionDeniedError`
+(400 at the token endpoint, 403 elsewhere). `$statusCode` stays the status that LumoAuth
+sent.
 
 The SDK never retries a request by itself: a 429 throws at once. `$retryAfter` comes from
 the `Retry-After` header, as a number of seconds or as an HTTP date (then the seconds until
 that date). It is `null` when the answer has no such header.
 
-A 429 whose body code is `budget_exceeded` throws `LumoAuthBudgetExceededError`: a limit
-of the agent's budget is reached. `$retryAfter` is the number of seconds until the spent
-window starts again. The class extends `LumoAuthRateLimitError`, so a `catch` for the
+An answer whose body code is `budget_exceeded` throws `LumoAuthBudgetExceededError`: a
+limit of the agent's budget is reached. LumoAuth sends it with 429, and the SDK maps the
+code whatever the status. `$retryAfter` is the number of seconds until the spent window
+starts again. The class extends `LumoAuthRateLimitError`, so a `catch` for the
 rate-limit error catches it too.
 
-`LumoAuthApprovalDeniedError` and `LumoAuthApprovalTimeoutError` exist so that the
-taxonomy matches the other SDKs. The PHP SDK does not throw them.
-`approvals->require()` returns the status instead.
+`pollDeviceToken()` and `pollBackchannelToken()` throw `LumoAuthApprovalDeniedError` for
+`access_denied` and `LumoAuthApprovalTimeoutError` for `expired_token` and their deadline.
+`approvals->require()` does not throw them: it returns the status instead.
 `approvals` throws `LumoAuthApprovalNotDeliveredError` when LumoAuth sent no push prompt.
 See [Human approvals](#human-approvals).
 
@@ -1252,12 +1588,14 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 
 | Method | What it does | Needs |
 |---|---|---|
-| `ask($action, $context = null)` | The decision for an action | agent credential or user token |
-| `isAllowed($action, $context = null)` | The decision as a `bool` | agent credential or user token |
+| `ask($action, $context = null, $traceparent = null)` | The decision for an action; `$traceparent` is sent as the `traceparent` header | agent credential or user token |
+| `isAllowed($action, $context = null, $traceparent = null)` | The decision as a `bool` | agent credential or user token |
+| `listConnections()` | The token vault connections that the agent may use | the agent's own token |
+| `getConnectionToken($connectionId, $userId = null)` | A live token of the outside service | the agent's own token |
 | `me()` | Identity, capabilities and workspace | agent credential or user token (`authz:read` for capabilities) |
 | `info()`, `capabilities()`, `budget()` | Userinfo, capability names, budget policy | agent credential |
 | `register($name, $clientId, $description, $capabilities, $jwksUri)` | Registers an agent | user token with `admin:agents:write` |
-| `attest($agentId, $attestationToken, $scopes = null)` | Workload attestation: exchanges the workload's OIDC token for an access token of the agent | none (the OIDC token is the proof) |
+| `attest($agentId, $attestationToken, $scopes = null, $dpop = null)` | Workload attestation: exchanges the workload's OIDC token for an access token of the agent | none (the OIDC token is the proof) |
 | `authorizeMcpTool($serverId, $tool)` | The agent's decision for one MCP tool, as `AgentMcpToolDecision` | agent credential |
 
 **`$lumo->approvals`** (org, agent credential)
@@ -1285,8 +1623,16 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | Method | What it does |
 |---|---|
 | `authorizationUrl(…)` | Builds the URL for the authorization code flow |
-| `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials($clientId, $clientSecret, $scopes = null, $resource = null)` | Token grants. `$resource` (RFC 8707) becomes the token's `aud` |
-| `tokenExchange(…)` | RFC 8693 token exchange; `clientId` with `clientSecret` or `clientAssertion` authenticates an application |
+| `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials($clientId, $clientSecret = null, $scopes = null, $resource = null, $clientAuth = null, $dpop = null)` | Token grants. `$resource` (RFC 8707) becomes the token's `aud`; `$clientAuth` replaces the secret; `$dpop` binds the tokens |
+| `tokenExchange(…)` | RFC 8693 token exchange; `clientId` with `clientSecret` or `clientAssertion`, or `clientAuth`, authenticates an application; `dpop` binds the token |
+| `deviceAuthorization($scopes, $resource, $clientAuth, $clientId)`, `pollDeviceToken($device, …)` | The device authorization grant (RFC 8628) |
+| `pushAuthorizationRequest($params, $clientAuth, $dpop)`, `authorizationUrlForPushedRequest($clientId, $pushed)` | Pushed authorization requests (RFC 9126) and their sign-in address |
+| `backchannelAuthorize($scopes, $loginHint, $idTokenHint, $loginHintToken, $bindingMessage, $requestedExpiry, $acrValues, $clientAuth)`, `pollBackchannelToken($request, …)` | CIBA for an application, poll mode |
+| `introspect($token, $tokenTypeHint, $clientAuth)` | RFC 7662 introspection; `['active' => false]` is an answer |
+| `registerClient($metadata, $initialAccessToken)`, `getClientConfiguration($clientId, $registrationAccessToken)` | Dynamic client registration (RFC 7591, RFC 7592 read) |
+| `createRequestObject($params, $key, $clientId, $lifetime = 300)` | A signed request object (JAR, RFC 9101) |
+| `verifyAuthorizationResponse($responseJwt, $clientId, $expectedState)` | Checks a JARM response and returns its parameters |
+| `clientAttestationHeaders($attestation, $instanceKey, $challenge, $clientId)` | The two headers of attestation-based client authentication |
 | `revoke($token, $hint, $clientId, $clientSecret)` | Revokes a token |
 | `userinfo($accessToken = null)` | The OpenID Connect userinfo |
 
@@ -1301,6 +1647,7 @@ message that starts with "Delegation chain too deep".
 | Method | What it does | Needs |
 |---|---|---|
 | `getToken($serverId, $subjectToken = null)` | A token for one MCP server. `$serverId` is the server's https URL | any token |
+| `exchange($serverId, $subjectToken = null, $dpop = null)` | The whole token response; with `$dpop` a DPoP-bound token | any token |
 | `authorizeTool($serverId, $subjectType, $subjectId, $tool)` | The decision for one tool, as `McpToolDecision`. `$serverId` is the `mcp_…` ID | the MCP server's own token with `mcp:authorize` |
 
 **`$lumo->poppy`** (org, application credentials with `poppy:verify`)
@@ -1319,6 +1666,23 @@ $streamFactory)`, `relayHeaders()`, `content()` and `contentType()`.
 
 **`LumoAuth`**: `http()`, `api()`, `issuer()`, the read-only properties `baseUrl`, `orgId`
 and `customDomain`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
+
+**`LumoAuthAgent`**: `authenticate($scopes)`, `accessToken()`, `tokenType()`,
+`tokenScopes()`, `ask()`, `isAllowed()`, `info()`, `capabilities()`, `hasCapability()`,
+`budget()`, `isBudgetExhausted()`, `reportUsage()`, `authorizeMcpTool()`, `getMcpToken()`,
+`listConnections()`, `getConnectionToken()`, `clientAssertion()`, `dpopHeaders()`, and the
+properties `lumo`, `agents`, `jit`, `approvals`, `delegation`, `dpop`.
+
+**Verifiers** (namespace `LumoAuth\Verify`): `AccessTokenVerifier` (`forClient($lumo,
+$resource, $requireDpop, $replayCache, $clockSkew, $keyStore)`, `verify($token, $dpop)` →
+`AccessTokenClaims`), `JitTokenVerifier` (`forClient($lumo)`, `verify($token, $caller)` →
+`JitTokenClaims` with `covers()`), `DpopRequest`, `ReplayCache` / `InMemoryReplayCache`,
+`KeySetStore` / `Psr16KeySetStore` / `Psr6KeySetStore`.
+
+**Signers and keys**: `LumoAuth\OAuth\ClientAuth`, `LumoAuth\OAuth\ClientAssertionSigner`,
+`LumoAuth\OAuth\ClientAttestation`, `LumoAuth\Dpop\DpopProofSigner`,
+`LumoAuth\Jose\SigningKey`, `LumoAuth\Jose\Jwk` (thumbprints, signature checks) and
+`LumoAuth\Capabilities` (`covers()`, `anyCovers()`, `normalize()`).
 
 ## Troubleshooting
 
@@ -1348,6 +1712,13 @@ and `customDomain`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
 | `LumoAuthNotFoundError` on every call to an organization's own domain | The client has the domain as `baseUrl`, so its paths carry `/orgs/...` | Pass the domain as `customDomain` or set `LUMOAUTH_CUSTOM_DOMAIN` |
 | `LumoAuthConfigError` about the custom domain when the client is created | The value has a path, a query, a fragment or credentials, or it uses `http://` for another host than `localhost` | Pass the host name only, such as `auth.acme.com` |
 | `LumoAuthConfigError: AAuth signing needs ext-sodium` | `ext-sodium` is missing | Install or enable `ext-sodium` |
+| `LumoAuthConfigError: EC and RSA keys need ext-openssl` | `ext-openssl` is missing | Install or enable `ext-openssl` |
+| `invalid_request` "This client requires Pushed Authorization Requests" on the callback | The application has **Require PAR** or a FAPI profile | Push the request with `pushAuthorizationRequest()` and redirect to `authorizationUrlForPushedRequest()` |
+| `LumoAuthAuthenticationError` (`invalid_client`) from a token, PAR, device, CIBA or introspection call | The client authentication is wrong, or it is a method that the application may not use (a public client's `client_id` alone for a confidential application) | Pass the `ClientAuth` that the application is registered for |
+| `LumoAuthTokenError` `TOKEN_WRONG_AUDIENCE` from `AccessTokenVerifier` | The token was issued for another API, or its `resource` was written differently (a trailing `/` is another resource) | Ask the token with your API's identifier as `resource`, written the same way |
+| `LumoAuthTokenError` `TOKEN_MALFORMED` for every token in the framework guard | The application issues opaque access tokens | Set the access token format of the clients' application to JWT, or introspect the tokens |
+| `LumoAuthTokenError` `JIT_TOKEN_NOT_FOR_CALLER` | The JIT token belongs to another user or agent, or an agent's own approval came with a call for a user | Send the JIT token with the access token that it was issued for |
+| `LumoAuthApprovalTimeoutError` right after `pollDeviceToken()` or `pollBackchannelToken()` | `timeout:` or `expires_in` is shorter than the interval | Pass the answer of `deviceAuthorization()` / `backchannelAuthorize()`, which carries both |
 
 ## Versioning and compatibility
 

@@ -45,7 +45,7 @@ LUMOAUTH_API_KEY=lmk_…
 | `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | none; the organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | none; sent as `X-API-Key` |
 | `user_subject_attribute` | `LUMOAUTH_USER_SUBJECT_ATTRIBUTE` | `lumoauth_sub`; the user model attribute that holds the LumoAuth user ID |
-| `audience` | `LUMOAUTH_AUDIENCE` | none; the identifier of your API, such as `https://api.example.com`. When it is set, `lumoauth.auth` and the `lumoauth` guard accept only JWT access tokens whose `aud` names it. |
+| `audience` | `LUMOAUTH_AUDIENCE` | none; the identifier of your API, such as `https://api.example.com`. When it is set, `lumoauth.auth` and the `lumoauth` guard verify access tokens locally and accept only those whose `aud` names it. |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | none; the client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | none; the client secret of that application |
 | `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | none; the address that personal agents call, such as `https://shop.example.com`. The `lumoauth.poppy` middleware needs it. |
@@ -122,7 +122,13 @@ $asUser->permissions->check('document.edit');
 ## Accept bearer tokens from LumoAuth
 
 For an API, `lumoauth.auth` authenticates the request with a LumoAuth access token
-(`Authorization: Bearer …`). LumoAuth checks the token through its userinfo endpoint.
+(`Authorization: Bearer …`, or `Authorization: DPoP …` with a `DPoP` proof for a
+DPoP-bound token). Set `LUMOAUTH_AUDIENCE` to your API's identifier, the `resource` that
+clients ask tokens for: the middleware then verifies each token locally, with no call to
+LumoAuth per request. It checks the signature against the organization's keys, which it
+keeps in Laravel's cache, and `typ: at+jwt`, the issuer, `aud`, the expiry, test tokens,
+and the DPoP proof of a bound token. Without `LUMOAUTH_AUDIENCE` LumoAuth checks the
+token through its userinfo endpoint, which also accepts tokens for another API.
 
 ```php
 use Illuminate\Http\Request;
@@ -136,8 +142,9 @@ Route::middleware('lumoauth.auth')->group(function () {
 | Situation | Response |
 |---|---|
 | No token | 401 with `WWW-Authenticate: Bearer realm="api"` |
-| LumoAuth refuses the token, or it is for another API (with `audience` set) | 401 with `WWW-Authenticate: Bearer realm="api", error="invalid_token", …` |
-| LumoAuth cannot be reached | 503 `temporarily_unavailable`; the cause is logged |
+| The token is refused, or it is for another API (with `audience` set) | 401 with `WWW-Authenticate: Bearer realm="api", error="invalid_token", …` |
+| A DPoP-bound token without a valid proof, or sent as `Bearer` | 401 with `WWW-Authenticate: DPoP realm="api", error="invalid_token", …` |
+| LumoAuth, or its keys, cannot be reached | 503 `temporarily_unavailable`; the cause is logged |
 | The token is valid | `$request->user()` is a `LumoAuth\Laravel\Auth\LumoAuthUser` and the request continues |
 
 `LumoAuthUser` has `sub()`, `claims()` and the attribute `lumoauth_sub`, which
@@ -146,11 +153,12 @@ registers the guard `lumoauth` (`auth:lumoauth`, `Auth::guard('lumoauth')`) with
 check. Laravel's own `auth` middleware answers without the `WWW-Authenticate` header and
 may redirect to a login route, so prefer `lumoauth.auth` for an API.
 
-**Tokens for other APIs.** LumoAuth's userinfo endpoint also accepts an access token that
-was issued for another API (`aud` names that API). Set `LUMOAUTH_AUDIENCE` to your API's
-identifier, the `resource` that clients ask tokens for, to accept only tokens for your
-API. Then only JWT access tokens are accepted, because an opaque token shows no audience
-here.
+**With `LUMOAUTH_AUDIENCE`.** Only JWT access tokens are accepted: set the access token
+format of the clients' application to JWT. `LumoAuthUser::claims()` are then the token's
+claims (`sub`, `scope`, `client_id`, …), not the profile from userinfo. The DPoP check
+uses `$request->fullUrl()`: behind a proxy, configure Laravel's trusted proxies so that
+it is the address that the client called. A token is not checked for revocation before
+it expires; introspect it (`$lumo->auth->introspect()`) where that matters.
 
 ## Route middleware
 

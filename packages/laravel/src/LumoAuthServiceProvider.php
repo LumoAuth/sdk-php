@@ -15,7 +15,10 @@ use LumoAuth\Laravel\Http\Middleware\AuthenticateBearerToken;
 use LumoAuth\Laravel\Http\Middleware\RequirePermission;
 use LumoAuth\Laravel\Http\Middleware\RequirePoppySession;
 use LumoAuth\LumoAuth;
+use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Resource\AccessTokenCheck;
+use LumoAuth\Verify\DpopRequest;
+use LumoAuth\Verify\Psr16KeySetStore;
 
 final class LumoAuthServiceProvider extends ServiceProvider
 {
@@ -37,12 +40,28 @@ final class LumoAuthServiceProvider extends ServiceProvider
         });
         $this->app->alias(LumoAuth::class, 'lumoauth');
 
+        // One check per application: with an audience it verifies tokens locally and keeps
+        // the organization's keys in Laravel's cache, so a worker does not fetch them per request.
+        $this->app->singleton(AccessTokenCheck::class, static function ($app): AccessTokenCheck {
+            $store = null;
+            if ($app->bound('cache')) {
+                try {
+                    $store = new Psr16KeySetStore($app->make('cache')->store());
+                } catch (\Throwable) {
+                    $store = null;
+                }
+            }
+
+            return new AccessTokenCheck($app->make(LumoAuth::class), $app['config']->get('lumoauth.audience'), keyStore: $store);
+        });
+
         $this->app->bind(AuthenticateBearerToken::class, static function ($app): AuthenticateBearerToken {
             return new AuthenticateBearerToken(
                 $app->make(LumoAuth::class),
                 $app['config']->get('lumoauth.audience'),
                 $app->bound('auth') ? $app->make('auth') : null,
                 $app->bound('log') ? $app->make('log') : null,
+                $app->make(AccessTokenCheck::class),
             );
         });
 
@@ -51,13 +70,22 @@ final class LumoAuthServiceProvider extends ServiceProvider
         // for an API: it also answers 401 with the RFC 6750 WWW-Authenticate header.
         $this->callAfterResolving('auth', static function ($auth, $app): void {
             $auth->viaRequest('lumoauth', static function (Request $request) use ($app): ?LumoAuthUser {
-                $token = $request->bearerToken();
-                if ($token === null || $token === '') {
+                [$scheme, $token] = AuthenticateBearerToken::credential($request);
+                if ($token === null) {
                     return null;
                 }
+                $check = $app->make(AccessTokenCheck::class);
                 try {
-                    return new LumoAuthUser((new AccessTokenCheck($app->make(LumoAuth::class), $app['config']->get('lumoauth.audience')))->check($token));
+                    $dpop = $check->verifiesLocally() ? new DpopRequest($request->getMethod(), $request->fullUrl(), $request->headers->get('DPoP'), $scheme) : null;
+
+                    return new LumoAuthUser($check->check($token, $dpop));
                 } catch (LumoAuthAuthenticationError) {
+                    return null;
+                } catch (LumoAuthTokenError $e) {
+                    if ($e->errorCode === 'TOKEN_KEYS_UNAVAILABLE' && $app->bound('log')) {
+                        $app->make('log')->warning('A bearer access token could not be checked: ' . $e->getMessage());
+                    }
+
                     return null;
                 } catch (LumoAuthError $e) {
                     if ($app->bound('log')) {

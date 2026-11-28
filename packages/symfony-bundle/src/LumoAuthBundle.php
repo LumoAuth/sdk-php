@@ -11,8 +11,12 @@ use LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler;
 use LumoAuth\Symfony\Security\LumoAuthEntryPoint;
 use LumoAuth\Symfony\Security\LumoAuthPermissionVoter;
 use LumoAuth\Symfony\Security\LumoAuthUserProvider;
+use LumoAuth\Verify\Psr6KeySetStore;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
+use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\Definition;
+use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\DependencyInjection\Loader\Configurator\ContainerConfigurator;
 use Symfony\Component\HttpKernel\Bundle\AbstractBundle;
 
@@ -72,7 +76,8 @@ final class LumoAuthBundle extends AbstractBundle
                 ->scalarNode('api_key')->defaultValue('%env(default::LUMOAUTH_API_KEY)%')->info('Organization API key (sent as X-API-Key)')->end()
                 ->scalarNode('http_client')->defaultNull()->info('Service id of a PSR-18 client; discovered when null')->end()
                 ->scalarNode('user_identifier_claim')->defaultValue('sub')->info('userinfo claim used as the Symfony user identifier')->end()
-                ->scalarNode('audience')->defaultValue('%env(default::LUMOAUTH_AUDIENCE)%')->info('The identifier of your API, such as https://api.example.com. When set, the access-token handler accepts only JWT access tokens whose aud names it')->end()
+                ->scalarNode('audience')->defaultValue('%env(default::LUMOAUTH_AUDIENCE)%')->info('The identifier of your API, such as https://api.example.com. When set, the access-token handler verifies access tokens locally (signature, at+jwt, issuer, expiry, DPoP) and accepts only those whose aud names it')->end()
+                ->scalarNode('key_cache')->defaultValue('cache.app')->info('Service id of a PSR-6 cache pool that keeps the organization\'s signing keys between requests (local token verification); used when the service exists, null turns it off')->end()
                 ->booleanNode('permission_voter')->defaultTrue()->info('Register the voter that asks LumoAuth about permission attributes such as documents.edit')->end()
                 ->scalarNode('client_id')->defaultValue('%env(default::LUMOAUTH_CLIENT_ID)%')->info('Client ID of a confidential application whose allowed scopes include poppy:verify')->end()
                 ->scalarNode('client_secret')->defaultValue('%env(default::LUMOAUTH_CLIENT_SECRET)%')->info('Client secret of that application')->end()
@@ -83,6 +88,22 @@ final class LumoAuthBundle extends AbstractBundle
                     ->end()
                 ->end()
             ->end();
+    }
+
+    public function build(ContainerBuilder $container): void
+    {
+        parent::build($container);
+        $container->addCompilerPass(new class () implements CompilerPassInterface {
+            public function process(ContainerBuilder $container): void
+            {
+                $id = $container->hasParameter('lumoauth.key_cache') ? $container->getParameter('lumoauth.key_cache') : null;
+                if (!is_string($id) || $id === '' || !$container->has($id) || !$container->hasDefinition(LumoAuthAccessTokenHandler::class)) {
+                    return;
+                }
+                $container->getDefinition(LumoAuthAccessTokenHandler::class)
+                    ->setArgument('$keyStore', new Definition(Psr6KeySetStore::class, [new Reference($id)]));
+            }
+        });
     }
 
     /** @param array<string, mixed> $config */
@@ -107,7 +128,10 @@ final class LumoAuthBundle extends AbstractBundle
         $services->set(LumoAuthAccessTokenHandler::class)
             ->arg('$lumo', service(LumoAuth::class))
             ->arg('$identifierClaim', $config['user_identifier_claim'])
-            ->arg('$audience', $config['audience']);
+            ->arg('$audience', $config['audience'])
+            ->arg('$requestStack', service('request_stack')->nullOnInvalid());
+        // The key store is added by KeySetStorePass when the cache pool exists.
+        $container->parameters()->set('lumoauth.key_cache', $config['key_cache']);
         $services->set(LumoAuthUserProvider::class);
         $services->set(LumoAuthEntryPoint::class);
         if ($config['permission_voter']) {
