@@ -1,0 +1,149 @@
+# Publishes the three PHP packages when a release tag php-v<X.Y.Z> is pushed
+# (playbooks/release/sdk-release php … pushes it; see playbooks/sdk-ci-publishing.md).
+#
+# Packagist reads the packages from three public mirror repositories, one per package. This
+# workflow splits each packages/<dir> out of the tagged commit (git subtree split), pushes the split
+# to its mirror's main branch and tags it v<X.Y.Z>. Packagist sees the new tag through the mirror's
+# GitHub hook within minutes.
+#
+# The push uses a token of the LumoAuth release GitHub App, made for this run and limited to the
+# three mirrors (Contents: write). Only jobs in the `packagist` environment can read the App's key.
+#
+# The workflow that runs is the copy in the tagged commit, so the checks in it catch mistakes, not
+# someone who can push tags. Who can publish is set in GitHub: the tag ruleset (who may create
+# php-v* tags) and the `packagist` environment (only php-v* tags may deploy to it).
+name: Release
+
+on:
+  push:
+    tags: ['php-v*']
+
+permissions: {}
+
+# bash -eo pipefail: a failing command inside a pipe fails the step.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Check the tag and test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - name: Run only in LumoAuth/sdk-php
+        run: |
+          if [[ $GITHUB_REPOSITORY != LumoAuth/sdk-php ]]; then
+            echo "::error::This workflow publishes LumoAuth/sdk-php, not $GITHUB_REPOSITORY"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check the tag
+        id: tag
+        env:
+          RELEASE_SIGNERS: ${{ vars.RELEASE_SIGNERS }}
+        run: |
+          tag=$GITHUB_REF_NAME
+          version=${tag#php-v}
+          if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::$tag is not php-v<X.Y.Z>"; exit 1
+          fi
+          if [[ $(git cat-file -t "refs/tags/$tag") != tag ]]; then
+            echo "::error::$tag is a lightweight tag; release tags are annotated"; exit 1
+          fi
+          have=$(sed -n "s/^ *public const VERSION = '\(.*\)';\$/\1/p" packages/lumoauth/src/LumoAuth.php)
+          if [[ $have != "$version" ]]; then
+            echo "::error::LumoAuth::VERSION is $have, the tag says $version"; exit 1
+          fi
+          if [[ -n $RELEASE_SIGNERS ]]; then
+            printf '%s\n' "$RELEASE_SIGNERS" > "$RUNNER_TEMP/allowed_signers"
+            if ! git -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/allowed_signers" verify-tag "refs/tags/$tag"; then
+              echo "::error::$tag is not signed by a key in the RELEASE_SIGNERS variable"; exit 1
+            fi
+          else
+            echo "::warning::The RELEASE_SIGNERS variable is not set, so the tag signature was not checked"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.4'
+          extensions: sodium, mbstring, json
+          coverage: none
+
+      # The contract suites skip here: sdk-contract is private. The release tool runs them before
+      # it creates the tag.
+      - name: Test
+        run: |
+          composer validate --strict --no-check-all --no-check-lock
+          composer install --no-interaction --no-progress --prefer-dist
+          composer validate-packages
+          vendor/bin/phpunit
+
+  publish:
+    name: Push the splits to the mirrors
+    needs: test
+    runs-on: ubuntu-24.04
+    environment:
+      name: packagist
+      url: https://packagist.org/packages/lumoauth/
+    permissions:
+      contents: read
+    steps:
+      # Full history: git subtree split walks it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        id: app
+        with:
+          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: LumoAuth
+          repositories: lumoauth-php,symfony-bundle,laravel
+          permission-contents: write
+
+      # This job runs only git: no Composer and no project code sees the token.
+      - name: Split and push
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
+          TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          echo "::add-mask::$auth"
+          gitauth() { git -c "http.https://github.com/.extraheader=$auth" "$@"; }
+          # packages/<dir>:<mirror repository>
+          for p in lumoauth:lumoauth-php symfony-bundle:symfony-bundle laravel:laravel; do
+            dir=${p%%:*} mirror=${p##*:}
+            url=https://github.com/LumoAuth/$mirror.git
+            sha=$(git subtree split --prefix="packages/$dir" HEAD)
+            name=$(git show "$sha:composer.json" | jq -r .name)
+            if [[ $name != "lumoauth/$dir" ]]; then
+              echo "::error::the split of packages/$dir has composer name $name"; exit 1
+            fi
+            have=$(gitauth ls-remote "$url" "refs/tags/v$VERSION" | cut -f1)
+            if [[ -n $have ]]; then
+              if [[ $have != "$sha" ]]; then
+                echo "::error::$mirror already has v$VERSION at another commit ($have, the split is $sha)"; exit 1
+              fi
+              echo "$mirror already has v$VERSION at $sha"
+              continue
+            fi
+            # --force: every split is derived history; Composer resolves by tag, never by branch.
+            gitauth push --force "$url" "$sha:refs/heads/main"
+            gitauth push "$url" "$sha:refs/tags/v$VERSION"
+            echo "$mirror: v$VERSION at $sha" >> "$GITHUB_STEP_SUMMARY"
+          done

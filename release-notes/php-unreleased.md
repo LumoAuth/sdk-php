@@ -40,6 +40,12 @@ All three packages have code changes: `lumoauth/lumoauth`, `lumoauth/laravel` an
 - **Trace context**: `agents->ask()` and `isAllowed()` take `traceparent`.
 - **Capabilities**: `Capabilities::covers()` / `anyCovers()` match agent capabilities as
   LumoAuth does.
+- **Rich authorization requests** (RFC 9396): `authorizationDetails:` on
+  `authorizationUrl()`, `pushAuthorizationRequest()`, `deviceAuthorization()`,
+  `createRequestObject()` (a JSON array claim) and `delegation->consentUrl()`, and on
+  `refreshToken()` / `exchangeCode()` to ask for a subset (`[]` for none);
+  `OAuth\AuthorizationDetails::of()` reads them from token responses and introspection
+  answers, and `AccessTokenClaims::authorizationDetails()` from verified access tokens.
 - JOSE signing and verification over `ext-openssl` and `ext-sodium` (`Jose\SigningKey`,
   `Jose\Jwk`, `Jose\Jws`): ES256/384/512, RS256/384/512, PS256/384/512 and EdDSA, with no
   new Composer dependency.

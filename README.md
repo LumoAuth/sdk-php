@@ -462,6 +462,37 @@ secret passes `clientAuth:` to `exchangeCode()`, `refreshToken()` and
 `clientCredentials()` (see
 [Client authentication](#client-authentication-secrets-keys-and-attestation)).
 
+**Fine-grained permissions (RFC 9396).** Pass `authorizationDetails:` to ask for more
+than scopes can say, such as one payment. It is a list of objects, and each needs a
+`type`. `authorizationUrl()`, `pushAuthorizationRequest()`, `deviceAuthorization()` and
+`delegation->consentUrl()` send it as a JSON string; `createRequestObject()` puts it in the
+request object as a JSON array. The SDK checks only that each entry is an object with a
+`type`; LumoAuth checks the rest.
+
+```php
+use LumoAuth\OAuth\AuthorizationDetails;
+
+$url = $lumo->auth->authorizationUrl('client_…', 'https://app.example.com/callback', 'openid', $state,
+    codeChallenge: $challenge,
+    authorizationDetails: [[
+        'type' => 'payment_initiation',
+        'actions' => ['initiate'],
+        'instructedAmount' => ['currency' => 'EUR', 'amount' => '123.50'],
+    ]],
+);
+
+// After the code exchange: what LumoAuth granted (every member kept).
+$granted = AuthorizationDetails::of($tokens);
+```
+
+`AuthorizationDetails::of()` reads the same list from an introspection answer, and
+`$claims->authorizationDetails()` from a verified access token. `refreshToken()` and
+`exchangeCode()` take `authorizationDetails:` too: a subset of the grant for the new
+token, or `[]` for none; without it the token holds the whole grant. A request that LumoAuth
+refuses (an unknown type, a member or action that the type does not allow, more than the
+grant) throws `LumoAuthApiError` with the code `invalid_authorization_details`; at the
+authorization endpoint the callback carries that `error` instead.
+
 **Pushed authorization requests (PAR).** With PAR the application sends the parameters
 of the sign-in to LumoAuth first, from its server. The browser then gets an address with
 only `client_id` and `request_uri`, so no parameter can be read or changed on the way. An
@@ -656,6 +687,7 @@ try {
 $claims->sub;                          // the user, or agent_agt_… for an agent
 $claims->hasScope('orders:read');      // scopes compare exactly
 $claims->hasCapability('invoices:read');   // agent capabilities match as LumoAuth matches them
+$claims->authorizationDetails();           // RFC 9396 details that the token grants
 ```
 
 `$e->errorCode` says why a token was refused: `TOKEN_EXPIRED`, `TOKEN_WRONG_AUDIENCE`,
@@ -1622,15 +1654,15 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 
 | Method | What it does |
 |---|---|
-| `authorizationUrl(…)` | Builds the URL for the authorization code flow |
+| `authorizationUrl(…, $authorizationDetails = null)` | Builds the URL for the authorization code flow; `$authorizationDetails` (RFC 9396) is sent as JSON |
 | `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials($clientId, $clientSecret = null, $scopes = null, $resource = null, $clientAuth = null, $dpop = null)` | Token grants. `$resource` (RFC 8707) becomes the token's `aud`; `$clientAuth` replaces the secret; `$dpop` binds the tokens |
 | `tokenExchange(…)` | RFC 8693 token exchange; `clientId` with `clientSecret` or `clientAssertion`, or `clientAuth`, authenticates an application; `dpop` binds the token |
-| `deviceAuthorization($scopes, $resource, $clientAuth, $clientId)`, `pollDeviceToken($device, …)` | The device authorization grant (RFC 8628) |
-| `pushAuthorizationRequest($params, $clientAuth, $dpop)`, `authorizationUrlForPushedRequest($clientId, $pushed)` | Pushed authorization requests (RFC 9126) and their sign-in address |
+| `deviceAuthorization($scopes, $resource, $clientAuth, $clientId, $authorizationDetails)`, `pollDeviceToken($device, …)` | The device authorization grant (RFC 8628) |
+| `pushAuthorizationRequest($params, $clientAuth, $dpop, $authorizationDetails)`, `authorizationUrlForPushedRequest($clientId, $pushed)` | Pushed authorization requests (RFC 9126) and their sign-in address |
 | `backchannelAuthorize($scopes, $loginHint, $idTokenHint, $loginHintToken, $bindingMessage, $requestedExpiry, $acrValues, $clientAuth)`, `pollBackchannelToken($request, …)` | CIBA for an application, poll mode |
 | `introspect($token, $tokenTypeHint, $clientAuth)` | RFC 7662 introspection; `['active' => false]` is an answer |
 | `registerClient($metadata, $initialAccessToken)`, `getClientConfiguration($clientId, $registrationAccessToken)` | Dynamic client registration (RFC 7591, RFC 7592 read) |
-| `createRequestObject($params, $key, $clientId, $lifetime = 300)` | A signed request object (JAR, RFC 9101) |
+| `createRequestObject($params, $key, $clientId, $lifetime = 300, $now = null, $authorizationDetails = null)` | A signed request object (JAR, RFC 9101); `authorization_details` as a JSON array claim |
 | `verifyAuthorizationResponse($responseJwt, $clientId, $expectedState)` | Checks a JARM response and returns its parameters |
 | `clientAttestationHeaders($attestation, $instanceKey, $challenge, $clientId)` | The two headers of attestation-based client authentication |
 | `revoke($token, $hint, $clientId, $clientSecret)` | Revokes a token |
@@ -1678,6 +1710,9 @@ $resource, $requireDpop, $replayCache, $clockSkew, $keyStore)`, `verify($token, 
 `AccessTokenClaims`), `JitTokenVerifier` (`forClient($lumo)`, `verify($token, $caller)` →
 `JitTokenClaims` with `covers()`), `DpopRequest`, `ReplayCache` / `InMemoryReplayCache`,
 `KeySetStore` / `Psr16KeySetStore` / `Psr6KeySetStore`.
+
+**RFC 9396**: `LumoAuth\OAuth\AuthorizationDetails` (`of($response)`, `entries($value)`,
+`toJson($details)`, `assertValid($details)`).
 
 **Signers and keys**: `LumoAuth\OAuth\ClientAuth`, `LumoAuth\OAuth\ClientAssertionSigner`,
 `LumoAuth\OAuth\ClientAttestation`, `LumoAuth\Dpop\DpopProofSigner`,
