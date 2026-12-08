@@ -2,6 +2,17 @@
 
 This file collects the changes that the next release notes describe. It is not a release.
 
+## New after v1.8.0 in `lumoauth/lumoauth`
+
+- **Workload Authorization Grant**: `$agent->requestWorkloadGrant($audience)` asks
+  LumoAuth for a grant that names the agent at another authorization server, and
+  `$agent->redeemWorkloadGrant($grant, $resource, tokenEndpoint: …)` presents it there
+  for an access token. The same calls are on `$lumo->auth` (`requestWorkloadGrant()`,
+  `redeemWorkloadGrant()`). New type `LumoAuth\OAuth\WorkloadGrant` and constants
+  `Auth::WORKLOAD_GRANT_TOKEN_TYPE`, `Auth::WORKLOAD_GRANT_ASSERTION_TYPE`,
+  `Auth::WORKLOAD_GRANT_PROFILE` and `Auth::JWT_BEARER_GRANT`. See
+  [Workload Authorization Grant](../README.md#workload-authorization-grant-tokens-at-another-authorization-server).
+
 ## Packages
 
 All three packages have code changes: `lumoauth/lumoauth`, `lumoauth/laravel` and

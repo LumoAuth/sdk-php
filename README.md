@@ -46,6 +46,7 @@ byte for byte.
   - [Delegation and token exchange](#delegation-and-token-exchange)
   - [Tokens for MCP servers](#tokens-for-mcp-servers)
   - [Per-tool checks for MCP servers](#per-tool-checks-for-mcp-servers)
+  - [Workload Authorization Grant: tokens at another authorization server](#workload-authorization-grant-tokens-at-another-authorization-server)
   - [Verify requests from personal agents](#verify-requests-from-personal-agents)
   - [AAuth: signed agent requests](#aauth-signed-agent-requests)
   - [Calls that the SDK does not wrap](#calls-that-the-sdk-does-not-wrap)
@@ -1181,6 +1182,83 @@ or `agent`. The IDs and the tool name must not be empty. The server ID and the t
 must not contain `/`, `:`, `#` or `*`. A tool name has at most 80 characters. Bad input
 throws `LumoAuthValidationError`.
 
+### Workload Authorization Grant: tokens at another authorization server
+
+An agent often needs a token from an authorization server that is not its own, for
+example the one in front of a partner's MCP server. With a
+[Workload Authorization Grant](https://docs.lumoauth.dev/agents/workload-authorization-grant)
+the agent needs no client registration and no secret there. LumoAuth signs a short
+statement that names the agent, the grant. The other authorization server trusts your
+organization and gives the agent an access token for the grant.
+
+The agent makes two calls:
+
+```php
+use LumoAuth\LumoAuthAgent;
+
+$agent = new LumoAuthAgent(
+    clientId: 'agt_0123456789abcdef',
+    clientSecret: getenv('AGENT_CLIENT_SECRET'),
+    orgId: 'acme-corp',
+);
+
+// 1. Ask LumoAuth for a grant for that authorization server
+$grant = $agent->requestWorkloadGrant('https://auth.tickets.example');
+
+// 2. Present the grant there and get an access token for one resource
+$token = $agent->redeemWorkloadGrant(
+    $grant,
+    'https://tickets.example/mcp',
+    tokenEndpoint: 'https://auth.tickets.example/oauth/token',
+);
+$accessToken = $token['access_token'];
+```
+
+Before the first call works, an administrator of your organization does two things in
+the portal under **AI Agents → Agents → Agent platforms**. They list the authorization server with
+the agents that get a grant for it. They also switch **Issue grants for your own agents**
+on.
+
+The first argument of `requestWorkloadGrant()` is the issuer identifier of the other
+authorization server. Pass it exactly as it is listed in the portal. A trailing slash
+counts. `scopes:` (a list or one string) asks for some of the scopes that are listed for
+that server. Without it the grant carries all of them. The call returns a
+`LumoAuth\OAuth\WorkloadGrant` with `grant`, `expiresIn`, `scope` and `audience`.
+
+`redeemWorkloadGrant()` sends the grant with one `resource`, the API or MCP server that
+the token is for. The grant is the only credential of this call. The SDK sends no client
+ID, no secret and no API key with it. `tokenEndpoint:` is the token endpoint of the other
+authorization server, an absolute `https` URL. Without it the grant goes to the token
+endpoint of your own organization. The call returns the token response as an array.
+
+A grant is valid for a few minutes and works once. The answer never holds a refresh
+token. When the access token expires, request a new grant and redeem it.
+
+Four things to know:
+
+- Use the agent's normal token. LumoAuth refuses a grant request that comes with a
+  scope-narrowed agent token (an agent with `scopes:`, or `authenticate($scopes)`).
+- An agent that was created with `dpop: true` sends a DPoP proof with both calls. The
+  access token is then bound to the agent's key when the other server supports DPoP.
+  Check `$token['token_type']`, and send the token with `$agent->dpopHeaders()` when it
+  is `DPoP`.
+- LumoAuth answers `invalid_target` when the authorization server is not listed or the
+  agent is not named for it, and `invalid_scope` for a scope that is not listed. Both
+  throw `LumoAuthApiError` with that `errorCode`.
+- The SDK sends the grant to the token endpoint only. It does not follow a redirect: a
+  redirect answer throws `LumoAuthApiError`. When you pass your own PSR-18 client, use
+  one that does not follow redirects either.
+
+On a plain client the same calls are
+`$lumo->auth->requestWorkloadGrant($subjectToken, $audience)`, which takes the agent's
+access token, and `$lumo->auth->redeemWorkloadGrant($grant, $resource)`.
+
+**Your organization as the authorization server.** When your organization accepts the
+agents of another platform (the platform is registered under **AI Agents → Agents → Agent
+platforms**), an agent of that platform redeems its grant at your token endpoint. With
+this SDK that is `$lumo->auth->redeemWorkloadGrant($grant, $resource)` on a client that
+is configured for your organization, without `tokenEndpoint:`.
+
 ### Verify requests from personal agents
 
 A personal agent is an AI assistant that acts for one person, and it sends a
@@ -1657,6 +1735,8 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `authorizationUrl(…, $authorizationDetails = null)` | Builds the URL for the authorization code flow; `$authorizationDetails` (RFC 9396) is sent as JSON |
 | `exchangeCode(…)`, `refreshToken(…)`, `clientCredentials($clientId, $clientSecret = null, $scopes = null, $resource = null, $clientAuth = null, $dpop = null)` | Token grants. `$resource` (RFC 8707) becomes the token's `aud`; `$clientAuth` replaces the secret; `$dpop` binds the tokens |
 | `tokenExchange(…)` | RFC 8693 token exchange; `clientId` with `clientSecret` or `clientAssertion`, or `clientAuth`, authenticates an application; `dpop` binds the token |
+| `requestWorkloadGrant($subjectToken, $audience, $scopes = null, $subjectTokenType = Auth::ACCESS_TOKEN_TYPE, $dpop = null)` | Asks LumoAuth for a Workload Authorization Grant that names the agent at another authorization server; `$subjectToken` is the agent's access token. Returns `WorkloadGrant` |
+| `redeemWorkloadGrant($assertion, $resource, $scopes = null, $dpop = null, $tokenEndpoint = null)` | Presents a grant at the organization's token endpoint, or at `$tokenEndpoint`, and returns the token response; sends no client credential |
 | `deviceAuthorization($scopes, $resource, $clientAuth, $clientId, $authorizationDetails)`, `pollDeviceToken($device, …)` | The device authorization grant (RFC 8628) |
 | `pushAuthorizationRequest($params, $clientAuth, $dpop, $authorizationDetails)`, `authorizationUrlForPushedRequest($clientId, $pushed)` | Pushed authorization requests (RFC 9126) and their sign-in address |
 | `backchannelAuthorize($scopes, $loginHint, $idTokenHint, $loginHintToken, $bindingMessage, $requestedExpiry, $acrValues, $clientAuth)`, `pollBackchannelToken($request, …)` | CIBA for an application, poll mode |
@@ -1702,6 +1782,8 @@ and `customDomain`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
 **`LumoAuthAgent`**: `authenticate($scopes)`, `accessToken()`, `tokenType()`,
 `tokenScopes()`, `ask()`, `isAllowed()`, `info()`, `capabilities()`, `hasCapability()`,
 `budget()`, `isBudgetExhausted()`, `reportUsage()`, `authorizeMcpTool()`, `getMcpToken()`,
+`requestWorkloadGrant($audience, $scopes = null)`,
+`redeemWorkloadGrant($assertion, $resource, $scopes = null, $tokenEndpoint = null)`,
 `listConnections()`, `getConnectionToken()`, `clientAssertion()`, `dpopHeaders()`, and the
 properties `lumo`, `agents`, `jit`, `approvals`, `delegation`, `dpop`.
 
@@ -1713,6 +1795,11 @@ $resource, $requireDpop, $replayCache, $clockSkew, $keyStore)`, `verify($token, 
 
 **RFC 9396**: `LumoAuth\OAuth\AuthorizationDetails` (`of($response)`, `entries($value)`,
 `toJson($details)`, `assertValid($details)`).
+
+**Workload Authorization Grant**: `LumoAuth\OAuth\WorkloadGrant` (`grant`, `expiresIn`,
+`scope`, `audience`) and the constants `Auth::WORKLOAD_GRANT_TOKEN_TYPE`,
+`Auth::WORKLOAD_GRANT_ASSERTION_TYPE`, `Auth::WORKLOAD_GRANT_PROFILE` and
+`Auth::JWT_BEARER_GRANT`.
 
 **Signers and keys**: `LumoAuth\OAuth\ClientAuth`, `LumoAuth\OAuth\ClientAssertionSigner`,
 `LumoAuth\OAuth\ClientAttestation`, `LumoAuth\Dpop\DpopProofSigner`,
