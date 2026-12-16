@@ -12,7 +12,7 @@ jobs:
       matrix:
         # 8.1 is the floor that the packages declare. composer.lock is not committed,
         # so each version resolves its own tools: PHPUnit 10 and Symfony 6.4 on 8.1,
-        # PHPUnit 11, Symfony 7 and Laravel 12 on 8.3 and 8.4.
+        # PHPUnit 11 and Laravel 13 with Symfony 7 on 8.3 and with Symfony 8 on 8.4.
         php: ['8.1', '8.3', '8.4']
     steps:
       - uses: actions/checkout@v7
@@ -29,7 +29,7 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: sodium, mbstring, json
           coverage: none
-      # Laravel 11 and 12 need PHP 8.2, and Composer blocks Laravel 10 because of
+      # Laravel 11 and later need PHP 8.2, and Composer blocks Laravel 10 because of
       # security advisories. On 8.1 the Laravel tests skip and say so.
       - name: Laravel cannot be installed on PHP 8.1
         if: matrix.php == '8.1'

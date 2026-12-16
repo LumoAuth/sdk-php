@@ -62,8 +62,8 @@ byte for byte.
 | Package | Needs |
 |---|---|
 | `lumoauth/lumoauth` | PHP 8.1 or later, `ext-json`, and a PSR-18 HTTP client with PSR-17 factories (for example Guzzle). EC and RSA keys (client assertions, DPoP, request objects, local token verification) need `ext-openssl`. AAuth signing and Ed25519 keys need `ext-sodium`. |
-| `lumoauth/symfony-bundle` | Symfony 6.4 or 7 |
-| `lumoauth/laravel` | Laravel 11 or 12, which need PHP 8.2 or later |
+| `lumoauth/symfony-bundle` | Symfony 6.4, 7 or 8 |
+| `lumoauth/laravel` | Laravel 12 (PHP 8.2 or later) or Laravel 13 (PHP 8.3 or later) |
 
 The SDK finds an installed PSR-18 client on its own through `php-http/discovery`.
 Guzzle, Symfony HttpClient and other common clients work.
@@ -72,8 +72,8 @@ Guzzle, Symfony HttpClient and other common clients work.
 
 ```bash
 composer require lumoauth/lumoauth guzzlehttp/guzzle   # plain PHP
-composer require lumoauth/symfony-bundle                # Symfony 6.4 / 7
-composer require lumoauth/laravel                       # Laravel 11 / 12
+composer require lumoauth/symfony-bundle                # Symfony 6.4 / 7 / 8
+composer require lumoauth/laravel                       # Laravel 12 / 13
 ```
 
 Skip `guzzlehttp/guzzle` when your application already has a PSR-18 client. Each command
@@ -1871,10 +1871,10 @@ python3 ../sdk-contract/scripts/gen-php-routes.py            # regenerate packag
 ```
 
 `composer.lock` is not committed, so each PHP version resolves its own tools. PHP 8.1
-gets PHPUnit 10 and Symfony 6.4. Later PHP versions get PHPUnit 11, Symfony 7 and
-Laravel 12.
+gets PHPUnit 10 and Symfony 6.4. Later PHP versions get PHPUnit 11 and the newest Symfony
+and Laravel that run on them: Symfony 7 on PHP 8.3, Symfony 8 from PHP 8.4, and Laravel 13.
 
-Laravel 11 and 12 need PHP 8.2. On PHP 8.1, remove the dependency before you install,
+Laravel needs PHP 8.2 or later. On PHP 8.1, remove the dependency before you install,
 and do not commit that change:
 
 ```bash

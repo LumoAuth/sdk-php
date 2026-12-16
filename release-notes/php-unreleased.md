@@ -13,6 +13,21 @@ This file collects the changes that the next release notes describe. It is not a
   `Auth::WORKLOAD_GRANT_PROFILE` and `Auth::JWT_BEARER_GRANT`. See
   [Workload Authorization Grant](../README.md#workload-authorization-grant-tokens-at-another-authorization-server).
 
+## New after v1.8.0 in `lumoauth/laravel`
+
+- **Laravel 13** is supported, next to Laravel 12.
+- **Changed:** Laravel 11 is no longer supported. Its security fixes ended on 12 March 2026.
+  An application on Laravel 11 keeps the version of `lumoauth/laravel` that it has; update it
+  to Laravel 12 or 13 to get new versions.
+
+## New after v1.8.0 in `lumoauth/symfony-bundle`
+
+- **Symfony 8** is supported, next to Symfony 6.4 and 7.
+- **Changed:** `LumoAuthAccessTokenHandler` ends a request with 503
+  (`Cache-Control: no-store`) when LumoAuth or its keys cannot be reached, or when LumoAuth
+  answers with an error that says nothing about the token. It answered 401, which tells a
+  client to drop a good token. No token is accepted meanwhile, and Symfony logs the cause.
+
 ## Packages
 
 All three packages have code changes: `lumoauth/lumoauth`, `lumoauth/laravel` and

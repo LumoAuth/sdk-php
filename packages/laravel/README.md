@@ -1,6 +1,6 @@
 # lumoauth/laravel
 
-The LumoAuth package for Laravel 11 and 12. It adds four things:
+The LumoAuth package for Laravel 12 and 13. It adds four things:
 
 - A service provider that registers `LumoAuth\LumoAuth` as a singleton.
 - The `LumoAuth` facade.
@@ -11,8 +11,9 @@ The LumoAuth package for Laravel 11 and 12. It adds four things:
 The package builds on the core SDK, [`lumoauth/lumoauth`](../lumoauth/README.md). That
 package documents the namespaces, credentials, scopes and errors.
 
-Laravel 11 and 12 need PHP 8.2 or later. The package does not support Laravel 10:
-Composer refuses to install Laravel 10 because of its security advisories.
+Laravel 12 needs PHP 8.2 or later, and Laravel 13 needs PHP 8.3 or later. The package does
+not support Laravel 11 and earlier: they get no security fixes any more, and Composer refuses
+to install versions with known security advisories.
 
 ## Install
 

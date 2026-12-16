@@ -1,6 +1,6 @@
 # lumoauth/symfony-bundle
 
-The LumoAuth bundle for Symfony 6.4 and 7. It does three things:
+The LumoAuth bundle for Symfony 6.4, 7 and 8. It does three things:
 
 - It registers the `LumoAuth\LumoAuth` client as a service that you can autowire.
 - It provides `LumoAuthAccessTokenHandler`, which lets the Symfony security component
@@ -184,8 +184,9 @@ public function edit(string $id, #[CurrentUser] LumoAuthUser $user): JsonRespons
   false` to leave it out.
 - A request without a token gets 401 with `WWW-Authenticate: Bearer realm="api"` from
   `LumoAuthEntryPoint`. An invalid or expired token causes a `BadCredentialsException`,
-  and Symfony answers 401 with `error="invalid_token"`. When LumoAuth cannot be reached,
-  the request also fails with 401.
+  and Symfony answers 401 with `error="invalid_token"`. When LumoAuth or its keys cannot
+  be reached, no token is accepted: the request ends with 503 (`Cache-Control: no-store`),
+  and Symfony logs the cause.
 - **With `audience`.** Only JWT access tokens are accepted: set the access token format
   of the clients' application to JWT. The badge then carries the token's claims (`sub`,
   `scope`, `client_id`, …), not the profile from userinfo. A token is not checked for
