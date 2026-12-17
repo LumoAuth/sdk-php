@@ -10,7 +10,7 @@
         "illuminate/contracts": "^12.0 || ^13.0",
         "illuminate/http": "^12.0 || ^13.0",
         "illuminate/support": "^12.0 || ^13.0",
-        "lumoauth/lumoauth": "^1.0"
+        "lumoauth/lumoauth": "^2.0"
     },
     "autoload": {
         "psr-4": { "LumoAuth\\Laravel\\": "src/" }
