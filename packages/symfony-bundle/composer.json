@@ -7,7 +7,7 @@
     "homepage": "https://lumoauth.dev",
     "require": {
         "php": "^8.1",
-        "lumoauth/lumoauth": "^1.0",
+        "lumoauth/lumoauth": "^2.0",
         "nyholm/psr7": "^1.8",
         "symfony/config": "^6.4 || ^7.0 || ^8.0",
         "symfony/dependency-injection": "^6.4 || ^7.0 || ^8.0",
