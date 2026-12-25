@@ -23,7 +23,8 @@ use Symfony\Component\Security\Http\EntryPoint\AuthenticationEntryPointInterface
  */
 final class LumoAuthEntryPoint implements AuthenticationEntryPointInterface
 {
-    public function __construct(private readonly string $realm = 'api')
+    /** @param string|null $resourceMetadata the address of the protected resource metadata of the API (RFC 9728): `lumoauth.resource_metadata` */
+    public function __construct(private readonly string $realm = 'api', private readonly ?string $resourceMetadata = null)
     {
     }
 
@@ -32,7 +33,7 @@ final class LumoAuthEntryPoint implements AuthenticationEntryPointInterface
         return new JsonResponse(
             ['error' => 'unauthorized', 'error_description' => 'A bearer access token is required.'],
             Response::HTTP_UNAUTHORIZED,
-            ['WWW-Authenticate' => AccessTokenCheck::challenge(null, null, $this->realm)],
+            ['WWW-Authenticate' => AccessTokenCheck::challenge(null, null, $this->realm, resourceMetadata: $this->resourceMetadata)],
         );
     }
 }

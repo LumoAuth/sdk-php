@@ -4,22 +4,42 @@ declare(strict_types=1);
 
 namespace LumoAuth\Symfony\Security;
 
+use LumoAuth\Resource\AccessTokenPrincipal;
 use Symfony\Component\Security\Core\User\UserInterface;
 
 /**
  * The person or agent of a LumoAuth access token, as a Symfony user.
- * LumoAuthUserProvider creates it from the claims that the access-token handler
- * read from userinfo. The identifier is the claim named by
- * `lumoauth.user_identifier_claim` (default `sub`).
+ * LumoAuthUserProvider creates it from the verified claims of the token, and from
+ * nothing else. The identifier is the claim named by `lumoauth.user_identifier_claim`
+ * (default `sub`).
+ *
+ * The accessors read the verified claims: getSub(), scopes(), hasScope(), clientId(),
+ * isAgent(), agentId(), act(), tokenRoles(), capabilities(), authorizationDetails()
+ * and isDpopBound(). token() is the raw access token, for calls that the API makes as
+ * the caller. It is left out of var_dump(), dump() and serialization.
  */
 final class LumoAuthUser implements UserInterface
 {
+    use AccessTokenPrincipal;
+
+    /** @var array<string, mixed> */
+    private array $claims;
+    /** @var list<string> */
+    private array $roles;
+    private string $identifier;
+    private ?string $token;
+
     /**
-     * @param array<string, mixed> $claims the userinfo claims
-     * @param list<string> $roles
+     * @param array<string, mixed> $claims the verified claims of the token
+     * @param list<string> $roles the Symfony roles of the user
+     * @param string|null $token the raw access token
      */
-    public function __construct(private readonly string $identifier, private readonly array $claims = [], private readonly array $roles = ['ROLE_USER'])
+    public function __construct(string $identifier, array $claims = [], array $roles = ['ROLE_USER'], #[\SensitiveParameter] ?string $token = null)
     {
+        $this->identifier = $identifier;
+        $this->claims = $claims;
+        $this->roles = $roles;
+        $this->token = $token;
     }
 
     public function getUserIdentifier(): string
@@ -27,7 +47,7 @@ final class LumoAuthUser implements UserInterface
         return $this->identifier;
     }
 
-    /** The LumoAuth user ID (the `sub` claim), or the identifier when the claims are not known. */
+    /** The subject (the `sub` claim), or the identifier when the claims are not known. */
     public function getSub(): string
     {
         $sub = $this->claims['sub'] ?? null;
@@ -35,12 +55,19 @@ final class LumoAuthUser implements UserInterface
         return is_string($sub) && $sub !== '' ? $sub : $this->identifier;
     }
 
-    /** @return array<string, mixed> */
+    /** @return array<string, mixed> every verified claim */
     public function getClaims(): array
     {
         return $this->claims;
     }
 
+    /** The raw access token, for calls that the API makes as the caller. Never log it. */
+    public function token(): ?string
+    {
+        return $this->token;
+    }
+
+    /** The Symfony roles. The `roles` claim of the token is tokenRoles(). */
     public function getRoles(): array
     {
         return $this->roles;
@@ -48,6 +75,32 @@ final class LumoAuthUser implements UserInterface
 
     public function eraseCredentials(): void
     {
-        // A token user holds no credential.
+        // A token user holds no credential that outlives the request.
+    }
+
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        return ['identifier' => $this->identifier, 'claims' => $this->claims, 'roles' => $this->roles];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        return ['identifier' => $this->identifier, 'claims' => $this->claims, 'roles' => $this->roles];
+    }
+
+    /** @param array<string, mixed> $data */
+    public function __unserialize(array $data): void
+    {
+        $this->identifier = is_string($data['identifier'] ?? null) ? $data['identifier'] : '';
+        $this->claims = is_array($data['claims'] ?? null) ? $data['claims'] : [];
+        $this->roles = is_array($data['roles'] ?? null) ? array_values(array_filter($data['roles'], 'is_string')) : [];
+        $this->token = null;
+    }
+
+    protected function principalClaims(): array
+    {
+        return $this->claims;
     }
 }

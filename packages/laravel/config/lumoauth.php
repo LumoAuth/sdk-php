@@ -11,13 +11,26 @@ return [
     // Organization API key, sent as X-API-Key. The lumoauth.permission middleware
     // asks about other users, so this key needs the authz:check scope.
     'api_key' => env('LUMOAUTH_API_KEY'),
-    // The identifier of your API: the `resource` that clients ask access tokens for, such as
-    // https://api.example.com. When it is set, the lumoauth.auth middleware and the lumoauth
-    // guard verify access tokens locally (signature against the organization's keys, kept in
-    // Laravel's cache; at+jwt; issuer; expiry; the DPoP proof of a bound token) and accept only
-    // those whose `aud` names it. Without it LumoAuth's userinfo endpoint checks every token,
-    // and it also accepts tokens that were issued for another API.
+    // The Resource URI of your API: the `resource` that clients ask access tokens for, such as
+    // https://api.example.com. The lumoauth.auth middleware and the lumoauth guard need it.
+    // They verify every access token locally (signature against the organization's keys, kept
+    // in Laravel's cache; at+jwt; issuer; expiry; the DPoP proof of a bound token) and accept
+    // only a token whose `aud` contains this value. Without it they throw LumoAuthConfigError.
+    // An application that uses only the API client does not need it.
     'audience' => env('LUMOAUTH_AUDIENCE'),
+    // Scopes that every request to lumoauth.auth must carry. A route adds its own with
+    // ->middleware('lumoauth.auth:orders:write').
+    'required_scopes' => [],
+    // true refuses every access token that is not DPoP-bound.
+    'require_dpop' => false,
+    // The public origin of your API, such as https://api.example.com, when the application
+    // sits behind a proxy. The address in a DPoP proof is compared with this origin and the
+    // request path. Leave it null when Laravel sees the public address (trusted proxies).
+    'public_origin' => null,
+    // The address where your API serves its protected resource metadata (RFC 9728), such as
+    // https://api.example.com/.well-known/oauth-protected-resource. Every 401 of lumoauth.auth
+    // then names it as resource_metadata, so that a client finds your authorization server.
+    'resource_metadata' => null,
     // User model attribute that holds the user's LumoAuth user ID (the `sub` of
     // their LumoAuth tokens). The lumoauth.permission middleware checks that ID.
     'user_subject_attribute' => env('LUMOAUTH_USER_SUBJECT_ATTRIBUTE', 'lumoauth_sub'),

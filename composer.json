@@ -13,10 +13,12 @@
     "require-dev": {
         "laravel/framework": "^12.0 || ^13.0",
         "nyholm/psr7": "^1.8",
+        "open-telemetry/api": "^1.0",
         "phpunit/phpunit": "^10.5 || ^11.0",
         "psr/cache": "^3.0",
         "symfony/config": "^6.4 || ^7.0 || ^8.0",
         "symfony/dependency-injection": "^6.4 || ^7.0 || ^8.0",
+        "symfony/http-client": "^6.4 || ^7.0 || ^8.0",
         "symfony/http-kernel": "^6.4 || ^7.0 || ^8.0",
         "symfony/security-http": "^6.4 || ^7.0 || ^8.0"
     },

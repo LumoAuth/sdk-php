@@ -60,9 +60,13 @@ lumoauth:
 | `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | The organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | Organization API key, sent as `X-API-Key` |
 | `http_client` | `null` | Service ID of a PSR-18 client. When it is `null`, the SDK finds one. |
-| `user_identifier_claim` | `sub` | The userinfo claim that becomes the user identifier in Symfony |
-| `audience` | `LUMOAUTH_AUDIENCE` | The identifier of your API, such as `https://api.example.com`. When it is set, the access-token handler verifies access tokens locally and accepts only those whose `aud` names it. |
-| `key_cache` | `cache.app` | The PSR-6 pool that keeps the organization's signing keys between requests (local verification). Used when the service exists; `null` turns it off. |
+| `user_identifier_claim` | `sub` | The claim of the access token that becomes the user identifier in Symfony |
+| `audience` | `LUMOAUTH_AUDIENCE` | The Resource URI of your API, such as `https://api.example.com`. The access token handler needs it, and accepts only a token whose `aud` contains it. See [Accept bearer tokens from LumoAuth](#accept-bearer-tokens-from-lumoauth). |
+| `required_scopes` | `[]` | Scopes that every request to the access token handler must carry |
+| `require_dpop` | `false` | `true` refuses every access token that is not DPoP-bound |
+| `public_origin` | `null` | The public origin of your API, for an application behind a proxy. The address in a DPoP proof is compared with it. |
+| `resource_metadata` | `null` | The address where your API serves its protected resource metadata (RFC 9728). Every 401 of `LumoAuthEntryPoint` and `LumoAuthAuthenticationFailureHandler` then names it. |
+| `key_cache` | `cache.app` | The PSR-6 pool that keeps the organization's signing keys and the used DPoP proofs between requests. Used when the service exists; `null` turns it off. |
 | `permission_voter` | `true` | Registers `LumoAuthPermissionVoter` |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | Client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | Client secret of that application |
@@ -135,13 +139,20 @@ $asUser->permissions->check('document.edit');
 ## Accept bearer tokens from LumoAuth
 
 `LumoAuthAccessTokenHandler` works with the security component's `access_token`
-authenticator. Set `audience` to your API's identifier, the `resource` that clients ask
-tokens for: the handler then verifies each token locally, with no call to LumoAuth per
-request. It checks the signature against the organization's keys (kept in `cache.app`),
-`typ: at+jwt`, the issuer, `aud`, the expiry, test tokens, and for a DPoP-bound token the
-`DPoP` proof of the current request. Without `audience` it calls the LumoAuth userinfo
-endpoint with the token, which also accepts tokens for another API. It returns a user
-badge whose identifier is the `sub` claim, or the claim set in `user_identifier_claim`.
+authenticator. It accepts a LumoAuth access token only when the token was issued for
+your API.
+
+**Set the audience first.** The audience is the Resource URI of your API: the value that
+a client sends as `resource` when it asks for a token. LumoAuth writes it into the `aud`
+claim of the token.
+
+```dotenv
+LUMOAUTH_AUDIENCE=https://api.example.com
+```
+
+The handler needs the audience. Without it the handler throws `LumoAuthConfigError` when
+Symfony creates it, and the message says what to set. No setting switches the audience
+check off. An application that uses only the API client does not need the audience.
 
 ```yaml
 # config/packages/security.yaml
@@ -156,6 +167,8 @@ security:
             entry_point: LumoAuth\Symfony\Security\LumoAuthEntryPoint
             access_token:
                 token_handler: LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler
+                token_extractors: LumoAuth\Symfony\Security\LumoAuthAccessTokenExtractor
+                failure_handler: LumoAuth\Symfony\Security\LumoAuthAuthenticationFailureHandler
     access_control:
         - { path: ^/api, roles: IS_AUTHENTICATED }
 ```
@@ -172,33 +185,117 @@ public function edit(string $id, #[CurrentUser] LumoAuthUser $user): JsonRespons
 }
 ```
 
-- `LumoAuthUserProvider` keeps no users: it gives a `LumoAuthUser` with the identifier
-  and the userinfo claims (`getSub()`, `getClaims()`). Your own provider works too: it
-  loads the user by the identifier, and the badge carries every userinfo claim as
-  attributes.
-- `LumoAuthPermissionVoter` answers `isGranted()` for an attribute in the form of a
-  LumoAuth permission (lower case with a dot, such as `documents.edit`) and no subject.
-  It asks LumoAuth with the API key whether the person holds the permission, so the key
-  needs the `authz:check` scope. It abstains on roles, on other attributes and on checks
-  with a subject, and denies when LumoAuth cannot be reached. Set `permission_voter:
-  false` to leave it out.
-- A request without a token gets 401 with `WWW-Authenticate: Bearer realm="api"` from
-  `LumoAuthEntryPoint`. An invalid or expired token causes a `BadCredentialsException`,
-  and Symfony answers 401 with `error="invalid_token"`. When LumoAuth or its keys cannot
-  be reached, no token is accepted: the request ends with 503 (`Cache-Control: no-store`),
-  and Symfony logs the cause.
-- **With `audience`.** Only JWT access tokens are accepted: set the access token format
-  of the clients' application to JWT. The badge then carries the token's claims (`sub`,
-  `scope`, `client_id`, …), not the profile from userinfo. A token is not checked for
-  revocation before it expires; introspect it (`$lumo->auth->introspect()`) where that
-  matters.
-- **DPoP-bound tokens.** The default header extractor reads `Authorization: Bearer` only.
-  For clients that send `Authorization: DPoP …`, define a service of
-  `Symfony\Component\Security\Http\AccessToken\HeaderAccessTokenExtractor` with the
-  arguments `'Authorization'` and `'DPoP'`, and list its id next to `header` in
-  `access_token.token_extractors`. The handler reads the method, the URL
-  and the `DPoP` header of the current request; behind a proxy, configure trusted proxies
-  so that the URL is the one that the client called.
+The handler verifies each token locally, with no call to LumoAuth per request. It checks
+these things:
+
+- The token is a JWT whose `typ` header is `at+jwt`, or `application/at+jwt`, which is
+  the long name of the same type. An ID token, a transaction
+  token and an opaque token are refused. Set the access token format of the clients'
+  application to JWT.
+- The signature matches a key of your organization. The handler keeps the keys in
+  `cache.app`.
+- The issuer is your organization, and `aud` contains your audience. A token for another
+  API of your organization is refused, and so is a token for LumoAuth's own API.
+- The token has not expired, and it is not a test token.
+- A DPoP-bound token comes with `Authorization: DPoP …` and a `DPoP` proof of this
+  request. The proof must be at most 60 seconds old and at most 60 seconds ahead of the
+  clock, and its `jti` must have 16 to 512 characters. The handler accepts each proof
+  once. It keeps the used proofs in `cache.app`, so every PHP process refuses a proof
+  that another process has seen.
+
+The handler never asks the UserInfo endpoint whether a token is valid. A token is not
+checked for revocation before it expires. Call `$lumo->auth->introspect()` where that
+matters.
+
+| Request | Answer |
+|---|---|
+| No token | 401 with `WWW-Authenticate: Bearer realm="api"`, from `LumoAuthEntryPoint` |
+| A refused token | 401 with `error="invalid_token"`. The scheme is `DPoP` for a DPoP-bound token. |
+| A required scope is missing | 403 with `error="insufficient_scope"` and the scope list |
+| The keys cannot be read | 503 with `Cache-Control: no-store`. No token is accepted, and Symfony logs the cause. |
+
+The answer to a refused token is always the same text. It does not say which check
+failed, and it never contains the token. `LumoAuthAuthenticationFailureHandler` sends the
+`DPoP` scheme and the 403. Without it Symfony answers every refusal with 401 and the
+`Bearer` scheme, and the token is refused in both cases.
+
+**The user.** `LumoAuthUserProvider` keeps no users. It builds a `LumoAuthUser` from the
+verified claims of the token and from nothing else:
+
+```php
+$user->getSub();                 // the subject: a user ID, or agent_agt_… for an agent
+$user->hasScope('orders:read');  // scopes compare exactly
+$user->clientId();
+$user->isAgent();                // true only for an agent token
+$user->agentId();                // agt_… or null
+$user->act();                    // the actor chain of a delegated token, or null
+$user->tokenRoles();             // the roles claim of the token
+$user->capabilities();
+$user->authorizationDetails();
+$user->token();                  // the raw token, for calls that your API makes as the caller
+```
+
+`getRoles()` stays the list of Symfony roles (`ROLE_USER`). The raw token is left out of
+`dump()`, `var_dump()` and serialization. Your own provider works too: it loads the user
+by the identifier, and the badge carries the verified claims as attributes.
+
+**More options** in `config/packages/lumoauth.yaml`:
+
+```yaml
+lumoauth:
+    audience: '%env(LUMOAUTH_AUDIENCE)%'
+    required_scopes: ['orders:read']    # every request must carry them
+    require_dpop: true                  # refuse a token that is not DPoP-bound
+    public_origin: 'https://api.example.com'
+    resource_metadata: 'https://api.example.com/.well-known/oauth-protected-resource'
+```
+
+Set `public_origin` when the application sits behind a proxy and does not see the public
+address. The handler then compares the address in a DPoP proof with this origin and the
+request path. With trusted proxies configured in Symfony, you do not need it.
+
+Set `resource_metadata` to the address where your API serves its protected resource
+metadata (RFC 9728). Every 401 of the entry point and of the failure handler then
+carries it, and a client reads there which authorization server issues tokens for your
+API:
+
+```text
+WWW-Authenticate: Bearer realm="api", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"
+```
+
+The value must be a full `http` or `https` address. Another value throws
+`LumoAuthConfigError` when Symfony creates the handler.
+
+**Permissions.** `LumoAuthPermissionVoter` answers `isGranted()` for an attribute in the
+form of a LumoAuth permission (lower case with a dot, such as `documents.edit`) and no
+subject. It asks LumoAuth with the API key whether the person holds the permission, so
+the key needs the `authz:check` scope. It grants only when LumoAuth answers with
+`allowed` as the boolean `true`. It abstains on roles, on other attributes and on checks
+with a subject. Set `permission_voter: false` to leave it out.
+
+Every vote is one request to LumoAuth. The voter keeps no answer, so a permission that
+was revoked stops working at the next check.
+
+When LumoAuth gives no decision, the request does not pass, and the caller does not get
+403 as if the person lacked the permission. The voter records the failure on the
+request, and `LumoAuthUpstreamFailureListener` answers the denial of a guarded route
+(`#[IsGranted]`, `denyAccessUnlessGranted()`, `access_control`):
+
+| What happened at LumoAuth | Answer to the caller |
+|---|---|
+| The person holds the permission | The request continues |
+| The person lacks the permission, or LumoAuth does not know the person | 403 |
+| No connection, a timeout, a status 5xx or 429 | 503 `temporarily_unavailable`, with `Retry-After` when LumoAuth sent a 429 with a whole number of seconds |
+| LumoAuth refused the API key or the request, or its answer could not be read | 502 `server_error` |
+
+Both answers carry `Cache-Control: no-store` and a fixed text. They never hold
+LumoAuth's message or status, and the voter writes the cause to the log at warning
+level. A client that asks for HTML gets the error page of your application for the
+status. Every other client gets a JSON body with `error` and `error_description`. A
+502 means that your application must be repaired, for example an API key without the
+`authz:check` scope. `is_granted()` in a template, outside a guard, just gets "no". A
+configuration error of the SDK (`LumoAuthConfigError`) is thrown, and Symfony answers
+500.
 
 ## Verify requests from personal agents
 

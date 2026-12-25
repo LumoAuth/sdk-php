@@ -1,6 +1,8 @@
 # LumoAuth PHP SDK: changes after v1.7.0 (unreleased)
 
 This file collects the changes that the next release notes describe. It is not a release.
+[`unreleased.md`](unreleased.md) lists the later changes, and it starts with the
+breaking changes of the next major version.
 
 ## New after v1.8.0 in `lumoauth/lumoauth`
 

@@ -6,8 +6,12 @@ namespace LumoAuth\Laravel\Http\Middleware;
 
 use Closure;
 use Illuminate\Http\Request;
-use LumoAuth\Error\LumoAuthNotFoundError;
+use LumoAuth\Error\LumoAuthConfigError;
+use LumoAuth\Error\LumoAuthError;
+use LumoAuth\Http\UpstreamFailure;
+use LumoAuth\Laravel\Http\UpstreamFailureException;
 use LumoAuth\LumoAuth;
+use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\HttpKernel\Exception\HttpException;
 
@@ -23,16 +27,29 @@ use Symfony\Component\HttpKernel\Exception\HttpException;
  *
  * Responses: 401 when nobody is signed in; 403 when a permission is missing,
  * when the user has no LumoAuth user ID, or when LumoAuth does not know that ID.
- * The configured API key needs the `authz:check` scope (or its creator needs the
- * `authz.check` permission) to ask about other users; otherwise the SDK throws
- * LumoAuthPermissionDeniedError, which is a configuration error.
+ * The configured API key needs the `authz:check` scope to ask about other users.
+ *
+ * Every request is one request to LumoAuth. The middleware keeps no answer, so a
+ * permission that was revoked stops working at the next request.
+ *
+ * Only an answer that says `allowed: true` lets the request pass. When LumoAuth gave
+ * no decision, the middleware throws UpstreamFailureException, and the caller never
+ * gets LumoAuth's own status (sdk-contract/vectors/upstream-failure.json):
+ *
+ * - 503 `temporarily_unavailable` when LumoAuth could not answer (no connection, a
+ *   timeout, a status 5xx or 429), with `Retry-After` when LumoAuth sent one;
+ * - 502 `server_error` when LumoAuth refused the API key or the request (for example
+ *   a key without the `authz:check` scope), or when its answer could not be read.
+ *
+ * The cause goes to the log at warning level. A configuration error of the SDK
+ * (LumoAuthConfigError) is thrown as it is, and Laravel answers 500.
  */
 final class RequirePermission
 {
     /** @var (Closure(mixed): ?string)|null */
     private static ?Closure $subjectResolver = null;
 
-    public function __construct(private readonly LumoAuth $lumo, private readonly ?string $subjectAttribute = null)
+    public function __construct(private readonly LumoAuth $lumo, private readonly ?string $subjectAttribute = null, private readonly ?LoggerInterface $logger = null)
     {
     }
 
@@ -78,7 +95,8 @@ final class RequirePermission
             throw new HttpException(401, 'Authentication required.');
         }
         if ($permissions === []) {
-            return $next($request);
+            // A guard without a check never lets a request pass.
+            throw new LumoAuthConfigError('The lumoauth.permission middleware needs at least one permission, for example lumoauth.permission:document.edit.');
         }
 
         $attribute = $this->subjectAttribute ?? (string) (function_exists('config') ? config('lumoauth.user_subject_attribute', 'lumoauth_sub') : 'lumoauth_sub');
@@ -89,11 +107,24 @@ final class RequirePermission
         }
 
         try {
-            $allowed = $this->lumo->permissions->checkAll($permissions, userId: $subject);
-        } catch (LumoAuthNotFoundError) {
-            throw new HttpException(403, 'LumoAuth does not know the signed-in user.');
+            $allowed = $this->lumo->permissions->checkAllDetailed($permissions, userId: $subject)['allowed'] ?? null;
+            // Only a boolean is a decision. An answer without one is not a denial of the person.
+            $failure = is_bool($allowed) ? null : UpstreamFailure::unreadableAnswer();
+        } catch (LumoAuthConfigError $e) {
+            throw $e;
+        } catch (LumoAuthError $e) {
+            $failure = UpstreamFailure::fromError($e);
+            if ($failure === null) {
+                throw new HttpException(403, 'LumoAuth does not know the signed-in user.');
+            }
         }
-        if (!$allowed) {
+        if ($failure !== null) {
+            // One line per failure, without a credential. The caller gets a fixed text.
+            $this->logger?->warning('LumoAuth gave no decision for the permissions {permissions}: {reason}', ['permissions' => implode(', ', $permissions), 'reason' => $failure->reason()]);
+
+            throw new UpstreamFailureException($failure);
+        }
+        if ($allowed !== true) {
             throw new HttpException(403, 'Missing permission: ' . implode(', ', $permissions));
         }
 

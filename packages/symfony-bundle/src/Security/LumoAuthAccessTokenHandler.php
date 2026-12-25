@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace LumoAuth\Symfony\Security;
 
-use LumoAuth\Error\LumoAuthApiError;
+use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthError;
-use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\LumoAuth;
 use LumoAuth\Resource\AccessTokenCheck;
 use LumoAuth\Verify\DpopRequest;
 use LumoAuth\Verify\KeySetStore;
+use LumoAuth\Verify\ReplayCache;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\HttpKernel\Exception\ServiceUnavailableHttpException;
 use Symfony\Component\Security\Core\Exception\BadCredentialsException;
@@ -19,76 +19,101 @@ use Symfony\Component\Security\Http\Authenticator\Passport\Badge\UserBadge;
 
 /**
  * Resolves a LumoAuth access token to a Symfony user, for the security component's
- * `access_token` authenticator. The UserBadge carries the claims as attributes, so a
- * user provider can build the user from them without a second round trip
- * (LumoAuthUserProvider does).
+ * `access_token` authenticator. The UserBadge carries the verified claims of the token
+ * as attributes, so a user provider can build the user from them (LumoAuthUserProvider does).
  *
- * With $audience (`lumoauth.audience`, the identifier of your API) the token is verified
- * locally: signature against the organization's keys (kept in `cache.app` when the
- * application has it), `typ: at+jwt`, issuer, `aud` = the audience, expiry, no test
- * token, and the DPoP proof of a DPoP-bound token (read from the current request). The
- * claims are then the token's. Without $audience the userinfo endpoint checks the token
- * (it also accepts tokens that were issued for another API) and the claims are userinfo's.
+ * Every token is verified locally: the signature against the organization's keys (kept
+ * in `cache.app` when the application has it), `typ` `at+jwt`, the issuer, `aud` = the
+ * audience, the expiry, no test token, and the DPoP proof of a DPoP-bound token (read
+ * from the current request, at most 60 seconds old, used once). UserInfo is never asked.
  *
- * A refused token is a BadCredentialsException (401). When LumoAuth or its keys cannot be
- * reached, no token is accepted and the request ends with 503.
+ * The audience (`lumoauth.audience`, default: the environment variable
+ * LUMOAUTH_AUDIENCE) is required. It is the Resource URI of this API. Without it the
+ * constructor throws LumoAuthConfigError, so the first request to the firewall fails
+ * with a message that says what to set.
+ *
+ * A refused token is a BadCredentialsException (401). When the keys cannot be read, no
+ * token is accepted and the request ends with 503.
  */
 final class LumoAuthAccessTokenHandler implements AccessTokenHandlerInterface
 {
+    /** Request attribute: the raw access token of the request, after it was verified. */
+    public const TOKEN_ATTRIBUTE = '_lumoauth_access_token';
+    /** Request attribute: the verified claims (LumoAuth\Verify\AccessTokenClaims). */
+    public const CLAIMS_ATTRIBUTE = '_lumoauth_access_token_claims';
+
     private readonly AccessTokenCheck $check;
 
+    /**
+     * @param list<string>|string|null $requiredScopes scopes that every request must carry
+     * @param string|null $resourceMetadata the address of the protected resource metadata of this API (RFC 9728);
+     *                                      LumoAuthAuthenticationFailureHandler writes it into the 401 challenge
+     *
+     * @throws LumoAuthConfigError when no audience is set
+     */
     public function __construct(
         LumoAuth $lumo,
         private readonly string $identifierClaim = 'sub',
         ?string $audience = null,
         private readonly ?RequestStack $requestStack = null,
         ?KeySetStore $keyStore = null,
+        array|string|null $requiredScopes = null,
+        bool $requireDpop = false,
+        ?ReplayCache $replayCache = null,
+        ?string $publicOrigin = null,
+        ?string $resourceMetadata = null,
     ) {
-        $this->check = new AccessTokenCheck($lumo, $audience, keyStore: $keyStore);
+        $this->check = new AccessTokenCheck(
+            $lumo,
+            $audience,
+            keyStore: $keyStore,
+            requiredScopes: $requiredScopes,
+            requireDpop: $requireDpop,
+            replayCache: $replayCache,
+            publicOrigin: $publicOrigin,
+            resourceMetadata: $resourceMetadata,
+        );
     }
 
-    public function getUserBadgeFrom(string $accessToken): UserBadge
+    public function getUserBadgeFrom(#[\SensitiveParameter] string $accessToken): UserBadge
     {
-        try {
-            $claims = $this->check->check($accessToken, $this->dpopRequest());
-        } catch (LumoAuthTokenError $e) {
-            if ($e->errorCode === 'TOKEN_KEYS_UNAVAILABLE') {
-                throw self::unavailable($e);
-            }
-            throw new BadCredentialsException(AccessTokenCheck::refusalText($e), 0, $e);
-        } catch (LumoAuthApiError $e) {
-            if (!in_array($e->statusCode, [400, 401, 403], true)) {
-                throw self::unavailable($e);
-            }
-            throw new BadCredentialsException('Invalid LumoAuth access token.', 0, $e);
-        } catch (LumoAuthError $e) {
-            throw self::unavailable($e);
+        $request = $this->requestStack?->getCurrentRequest();
+        $dpop = null;
+        if ($request !== null) {
+            [$scheme] = AccessTokenCheck::credential($request->headers->get('Authorization'));
+            $dpop = new DpopRequest($request->getMethod(), $this->check->publicUrl($request->getUri()), $request->headers->get('DPoP'), $scheme);
         }
-        $identifier = $claims[$this->identifierClaim] ?? null;
+        try {
+            $claims = $this->check->verify($accessToken, $dpop);
+        } catch (LumoAuthConfigError $e) {
+            throw $e;
+        } catch (LumoAuthError $e) {
+            if ($this->check->refusal($e)['status'] === 503) {
+                // The token could not be checked: nobody is signed in, and Symfony answers 503 and logs the cause.
+                // It is not a verdict about the token (a 401 tells the client to drop a good token).
+                throw new ServiceUnavailableHttpException(null, 'The access token cannot be checked right now.', $e, 0, ['Cache-Control' => 'no-store']);
+            }
+            throw new BadCredentialsException(AccessTokenCheck::NOT_ACCEPTED, 0, $e);
+        }
+        $identifier = $claims->claims[$this->identifierClaim] ?? null;
         if (!is_string($identifier) || $identifier === '') {
-            throw new BadCredentialsException(sprintf('The token has no "%s" claim.', $this->identifierClaim));
+            throw new BadCredentialsException(AccessTokenCheck::NOT_ACCEPTED);
+        }
+        if ($request !== null) {
+            $request->attributes->set(self::TOKEN_ATTRIBUTE, $accessToken);
+            $request->attributes->set(self::CLAIMS_ATTRIBUTE, $claims);
         }
 
-        return new UserBadge($identifier, null, $claims);
+        return new UserBadge($identifier, null, $claims->claims);
     }
 
     /**
-     * The token could not be checked: nobody is signed in, and Symfony answers 503 and logs the cause. It is not a
-     * verdict about the token, so it is no authentication failure (a 401 tells the client to drop a good token).
+     * The answer to a request that was not accepted (LumoAuthAuthenticationFailureHandler sends it).
+     *
+     * @return array{status: int, headers: array<string, string>, body: array{error: string, error_description: string}}
      */
-    private static function unavailable(LumoAuthError $cause): ServiceUnavailableHttpException
+    public function refusal(\Throwable $e, string $realm = 'api'): array
     {
-        return new ServiceUnavailableHttpException(null, 'The access token cannot be checked right now.', $cause, 0, ['Cache-Control' => 'no-store']);
-    }
-
-    private function dpopRequest(): ?DpopRequest
-    {
-        $request = $this->requestStack?->getCurrentRequest();
-        if ($request === null || !$this->check->verifiesLocally()) {
-            return null;
-        }
-        $scheme = preg_match('/\A(DPoP|Bearer) /i', (string) $request->headers->get('Authorization', ''), $m) === 1 && strcasecmp($m[1], 'DPoP') === 0 ? 'DPoP' : 'Bearer';
-
-        return new DpopRequest($request->getMethod(), $request->getUri(), $request->headers->get('DPoP'), $scheme);
+        return $this->check->refusal($e, $realm);
     }
 }

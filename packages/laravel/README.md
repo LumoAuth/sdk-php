@@ -46,7 +46,11 @@ LUMOAUTH_API_KEY=lmk_…
 | `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | none; the organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | none; sent as `X-API-Key` |
 | `user_subject_attribute` | `LUMOAUTH_USER_SUBJECT_ATTRIBUTE` | `lumoauth_sub`; the user model attribute that holds the LumoAuth user ID |
-| `audience` | `LUMOAUTH_AUDIENCE` | none; the identifier of your API, such as `https://api.example.com`. When it is set, `lumoauth.auth` and the `lumoauth` guard verify access tokens locally and accept only those whose `aud` names it. |
+| `audience` | `LUMOAUTH_AUDIENCE` | none; the Resource URI of your API, such as `https://api.example.com`. `lumoauth.auth` and the `lumoauth` guard need it, and accept only a token whose `aud` contains it. See [Accept bearer tokens from LumoAuth](#accept-bearer-tokens-from-lumoauth). |
+| `required_scopes` | none | `[]`; scopes that every request to `lumoauth.auth` must carry |
+| `require_dpop` | none | `false`; `true` refuses every access token that is not DPoP-bound |
+| `public_origin` | none | `null`; the public origin of your API, for an application behind a proxy |
+| `resource_metadata` | none | `null`; the address where your API serves its protected resource metadata (RFC 9728). Every 401 of `lumoauth.auth` then names it. |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | none; the client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | none; the client secret of that application |
 | `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | none; the address that personal agents call, such as `https://shop.example.com`. The `lumoauth.poppy` middleware needs it. |
@@ -122,44 +126,113 @@ $asUser->permissions->check('document.edit');
 
 ## Accept bearer tokens from LumoAuth
 
-For an API, `lumoauth.auth` authenticates the request with a LumoAuth access token
-(`Authorization: Bearer …`, or `Authorization: DPoP …` with a `DPoP` proof for a
-DPoP-bound token). Set `LUMOAUTH_AUDIENCE` to your API's identifier, the `resource` that
-clients ask tokens for: the middleware then verifies each token locally, with no call to
-LumoAuth per request. It checks the signature against the organization's keys, which it
-keeps in Laravel's cache, and `typ: at+jwt`, the issuer, `aud`, the expiry, test tokens,
-and the DPoP proof of a bound token. Without `LUMOAUTH_AUDIENCE` LumoAuth checks the
-token through its userinfo endpoint, which also accepts tokens for another API.
+For an API, the `lumoauth.auth` middleware authenticates the request with a LumoAuth
+access token. It accepts a token only when the token was issued for your API.
+
+**Set the audience first.** The audience is the Resource URI of your API: the value that
+a client sends as `resource` when it asks for a token. LumoAuth writes it into the `aud`
+claim of the token.
+
+```dotenv
+LUMOAUTH_AUDIENCE=https://api.example.com
+```
 
 ```php
 use Illuminate\Http\Request;
 
 Route::middleware('lumoauth.auth')->group(function () {
     Route::get('/me', fn (Request $request) => ['sub' => $request->user()->sub()]);
+    Route::post('/orders', CreateOrder::class)->middleware('lumoauth.auth:orders:write');
     Route::put('/documents/{id}', UpdateDocument::class)->middleware('lumoauth.permission:documents.edit');
 });
 ```
 
-| Situation | Response |
+The middleware and the `lumoauth` guard need the audience. Without it they throw
+`LumoAuthConfigError` when Laravel creates them, and the message says what to set. No
+setting switches the audience check off. Run `php artisan lumoauth:check` in your
+deployment: it reports a missing audience before the first request arrives. An
+application that uses only the API client does not need the audience.
+
+The middleware verifies each token locally, with no call to LumoAuth per request. It
+checks these things:
+
+- The token is a JWT whose `typ` header is `at+jwt`, or `application/at+jwt`, which is
+  the long name of the same type. An ID token, a transaction
+  token and an opaque token are refused. Set the access token format of the clients'
+  application to JWT.
+- The signature matches a key of your organization. The middleware keeps the keys in
+  Laravel's cache.
+- The issuer is your organization, and `aud` contains your audience. A token for another
+  API of your organization is refused, and so is a token for LumoAuth's own API.
+- The token has not expired, and it is not a test token.
+- A DPoP-bound token comes with `Authorization: DPoP …` and a `DPoP` proof of this
+  request. The proof must be at most 60 seconds old and at most 60 seconds ahead of the
+  clock, and its `jti` must have 16 to 512 characters. The middleware accepts each
+  proof once. It keeps the used proofs in Laravel's cache, so every worker refuses a
+  proof that another worker has seen.
+
+The middleware never asks the UserInfo endpoint whether a token is valid. A token is not
+checked for revocation before it expires. Call `$lumo->auth->introspect()` where that
+matters.
+
+| Request | Answer |
 |---|---|
 | No token | 401 with `WWW-Authenticate: Bearer realm="api"` |
-| The token is refused, or it is for another API (with `audience` set) | 401 with `WWW-Authenticate: Bearer realm="api", error="invalid_token", …` |
-| A DPoP-bound token without a valid proof, or sent as `Bearer` | 401 with `WWW-Authenticate: DPoP realm="api", error="invalid_token", …` |
-| LumoAuth, or its keys, cannot be reached | 503 `temporarily_unavailable`; the cause is logged |
-| The token is valid | `$request->user()` is a `LumoAuth\Laravel\Auth\LumoAuthUser` and the request continues |
+| A refused token | 401 with `error="invalid_token"`. The scheme is `DPoP` for a DPoP-bound token. |
+| A required scope is missing | 403 with `error="insufficient_scope"` and the scope list |
+| The keys cannot be read | 503 `temporarily_unavailable`. No token is accepted, and the cause is logged. |
+| The token is accepted | `$request->user()` is a `LumoAuth\Laravel\Auth\LumoAuthUser` and the request continues |
 
-`LumoAuthUser` has `sub()`, `claims()` and the attribute `lumoauth_sub`, which
-`lumoauth.permission` reads, so the two middlewares work together. The package also
-registers the guard `lumoauth` (`auth:lumoauth`, `Auth::guard('lumoauth')`) with the same
-check. Laravel's own `auth` middleware answers without the `WWW-Authenticate` header and
-may redirect to a login route, so prefer `lumoauth.auth` for an API.
+The answer to a refused token is always the same text. It does not say which check
+failed, and it never contains the token. The cause goes to the log at debug level.
 
-**With `LUMOAUTH_AUDIENCE`.** Only JWT access tokens are accepted: set the access token
-format of the clients' application to JWT. `LumoAuthUser::claims()` are then the token's
-claims (`sub`, `scope`, `client_id`, …), not the profile from userinfo. The DPoP check
-uses `$request->fullUrl()`: behind a proxy, configure Laravel's trusted proxies so that
-it is the address that the client called. A token is not checked for revocation before
-it expires; introspect it (`$lumo->auth->introspect()`) where that matters.
+**Scopes.** `lumoauth.auth:orders:write` requires the scope `orders:write` on that route.
+List several scopes with commas. `required_scopes` in `config/lumoauth.php` lists the
+scopes that every route requires. Scopes compare exactly.
+
+**The user.** `LumoAuthUser` is built from the verified claims of the token and from
+nothing else:
+
+```php
+$user = $request->user();
+$user->sub();                    // the subject: a user ID, or agent_agt_… for an agent
+$user->hasScope('orders:read');
+$user->clientId();
+$user->isAgent();                // true only for an agent token
+$user->agentId();                // agt_… or null
+$user->act();                    // the actor chain of a delegated token, or null
+$user->tokenRoles();             // the roles claim of the token
+$user->capabilities();
+$user->authorizationDetails();
+$user->token();                  // the raw token, for calls that your API makes as the caller
+```
+
+The attribute `lumoauth_sub` is the `sub` claim, which `lumoauth.permission` reads, so
+the two middlewares work together. The raw token is left out of `dd()`, `var_dump()` and
+serialization.
+
+The package also registers the guard `lumoauth` (`auth:lumoauth`,
+`Auth::guard('lumoauth')`) with the same check. Laravel's own `auth` middleware answers
+without the `WWW-Authenticate` header and may redirect to a login route, so prefer
+`lumoauth.auth` for an API.
+
+**More options** in `config/lumoauth.php`: `require_dpop` set to `true` refuses every
+token that is not DPoP-bound. Set `public_origin` (such as `https://api.example.com`)
+when the application sits behind a proxy and does not see the public address. The
+middleware then compares the address in a DPoP proof with this origin and the request
+path. With trusted proxies configured in Laravel, you do not need it.
+
+Set `resource_metadata` to the address where your API serves its protected resource
+metadata (RFC 9728), such as `https://api.example.com/.well-known/oauth-protected-resource`.
+Every 401 of the middleware then carries it, and a client reads there which
+authorization server issues tokens for your API:
+
+```text
+WWW-Authenticate: Bearer realm="api", resource_metadata="https://api.example.com/.well-known/oauth-protected-resource"
+```
+
+The value must be a full `http` or `https` address. Another value throws
+`LumoAuthConfigError` when Laravel creates the middleware.
 
 ## Route middleware
 
@@ -179,10 +252,24 @@ model attribute that `user_subject_attribute` names, `lumoauth_sub` by default.
 | LumoAuth does not know the ID (`SUBJECT_NOT_FOUND`) | 403 |
 | A listed permission is missing | 403 |
 | Every listed permission is granted | The request continues |
+| LumoAuth could not answer: no connection, a timeout, a status 5xx or 429 | 503 `temporarily_unavailable`, with `Retry-After` when LumoAuth sent a 429 with a whole number of seconds |
+| LumoAuth refused the API key or the request, or its answer could not be read | 502 `server_error` |
 
-The configured API key needs the `authz:check` scope. Without it, the SDK throws
-`LumoAuthPermissionDeniedError`, which Laravel reports as a server error. Treat that as a
-configuration error.
+Every request is one request to LumoAuth. The middleware keeps no answer, so a
+permission that was revoked stops working at the next request.
+
+The last two rows mean that LumoAuth gave no decision. The request does not pass, and
+the caller never gets LumoAuth's own status. The middleware throws
+`LumoAuth\Laravel\Http\UpstreamFailureException`, an HTTP exception with
+`Cache-Control: no-store` and a fixed text. It never holds LumoAuth's message, and the
+middleware writes the cause to the log at warning level. A client that asks for HTML
+gets your error page for the status, such as `errors/503.blade.php`. Every other
+client gets a JSON body with `error` and `error_description`.
+
+The configured API key needs the `authz:check` scope. Without it LumoAuth refuses the
+question, and the caller gets 502: your application must be repaired, not the caller's
+request. A configuration error of the SDK (`LumoAuthConfigError`) is thrown as it is,
+and Laravel answers 500.
 
 When the ID lives somewhere else, set a resolver in a service provider's `boot()` method:
 

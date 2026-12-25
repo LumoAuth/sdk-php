@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace LumoAuth\Symfony\Security;
 
+use LumoAuth\Verify\AccessTokenClaims;
+use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\Security\Core\Exception\UnsupportedUserException;
 use Symfony\Component\Security\Core\User\UserInterface;
 use Symfony\Component\Security\Core\User\UserProviderInterface;
 
 /**
  * User provider for a firewall that authenticates with LumoAuthAccessTokenHandler.
- * LumoAuth has checked the token already, so the provider keeps no users: it builds
- * a LumoAuthUser from the identifier and the userinfo claims of the token.
+ * The handler has verified the token already, so the provider keeps no users: it
+ * builds a LumoAuthUser from the identifier and the verified claims of the token.
  *
  *     security:
  *         providers:
@@ -21,10 +23,22 @@ use Symfony\Component\Security\Core\User\UserProviderInterface;
  */
 final class LumoAuthUserProvider implements UserProviderInterface
 {
-    /** @param array<string, mixed> $attributes the userinfo claims (Symfony 7.3+ passes them) */
+    public function __construct(private readonly ?RequestStack $requestStack = null)
+    {
+    }
+
+    /** @param array<string, mixed> $attributes the verified claims (Symfony 7.3+ passes them) */
     public function loadUserByIdentifier(string $identifier, array $attributes = []): UserInterface
     {
-        return new LumoAuthUser($identifier, $attributes);
+        $request = $this->requestStack?->getCurrentRequest();
+        $token = $request?->attributes->get(LumoAuthAccessTokenHandler::TOKEN_ATTRIBUTE);
+        $verified = $request?->attributes->get(LumoAuthAccessTokenHandler::CLAIMS_ATTRIBUTE);
+        if ($attributes === [] && $verified instanceof AccessTokenClaims) {
+            // A Symfony version that passes no attributes: the handler left the claims on the request.
+            $attributes = $verified->claims;
+        }
+
+        return new LumoAuthUser($identifier, $attributes, token: is_string($token) && $verified instanceof AccessTokenClaims ? $token : null);
     }
 
     public function refreshUser(UserInterface $user): UserInterface

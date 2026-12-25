@@ -7,11 +7,15 @@ namespace LumoAuth\Symfony;
 use LumoAuth\LumoAuth;
 use LumoAuth\Symfony\Poppy\PoppyVerificationValueResolver;
 use LumoAuth\Symfony\Poppy\RequirePoppySessionListener;
+use LumoAuth\Symfony\Security\LumoAuthAccessTokenExtractor;
 use LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler;
+use LumoAuth\Symfony\Security\LumoAuthAuthenticationFailureHandler;
 use LumoAuth\Symfony\Security\LumoAuthEntryPoint;
+use LumoAuth\Symfony\Security\LumoAuthUpstreamFailureListener;
 use LumoAuth\Symfony\Security\LumoAuthPermissionVoter;
 use LumoAuth\Symfony\Security\LumoAuthUserProvider;
 use LumoAuth\Verify\Psr6KeySetStore;
+use LumoAuth\Verify\Psr6ReplayCache;
 use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\Compiler\CompilerPassInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
@@ -33,8 +37,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service_c
  * An organization with a custom domain sets `custom_domain: 'auth.acme.com'`
  * instead of `url` and `org_id`.
  *
- * Then autowire `LumoAuth\LumoAuth` anywhere, and optionally authenticate
- * API requests with LumoAuth bearer tokens:
+ * Then autowire `LumoAuth\LumoAuth` anywhere. To accept LumoAuth access tokens in
+ * your API, also set `audience` (or LUMOAUTH_AUDIENCE) to the Resource URI of the API:
  *
  * # config/packages/security.yaml
  * security:
@@ -48,6 +52,8 @@ use function Symfony\Component\DependencyInjection\Loader\Configurator\service_c
  *             entry_point: LumoAuth\Symfony\Security\LumoAuthEntryPoint
  *             access_token:
  *                 token_handler: LumoAuth\Symfony\Security\LumoAuthAccessTokenHandler
+ *                 token_extractors: LumoAuth\Symfony\Security\LumoAuthAccessTokenExtractor
+ *                 failure_handler: LumoAuth\Symfony\Security\LumoAuthAuthenticationFailureHandler
  *
  * Then `#[IsGranted('documents.edit')]` asks LumoAuth (LumoAuthPermissionVoter).
  *
@@ -76,8 +82,12 @@ final class LumoAuthBundle extends AbstractBundle
                 ->scalarNode('api_key')->defaultValue('%env(default::LUMOAUTH_API_KEY)%')->info('Organization API key (sent as X-API-Key)')->end()
                 ->scalarNode('http_client')->defaultNull()->info('Service id of a PSR-18 client; discovered when null')->end()
                 ->scalarNode('user_identifier_claim')->defaultValue('sub')->info('userinfo claim used as the Symfony user identifier')->end()
-                ->scalarNode('audience')->defaultValue('%env(default::LUMOAUTH_AUDIENCE)%')->info('The identifier of your API, such as https://api.example.com. When set, the access-token handler verifies access tokens locally (signature, at+jwt, issuer, expiry, DPoP) and accepts only those whose aud names it')->end()
-                ->scalarNode('key_cache')->defaultValue('cache.app')->info('Service id of a PSR-6 cache pool that keeps the organization\'s signing keys between requests (local token verification); used when the service exists, null turns it off')->end()
+                ->scalarNode('audience')->defaultValue('%env(default::LUMOAUTH_AUDIENCE)%')->info('The Resource URI of your API, such as https://api.example.com. The access token handler needs it: it accepts only a token whose aud contains this value, and it throws LumoAuthConfigError without it. An application that uses only the API client does not need it')->end()
+                ->arrayNode('required_scopes')->scalarPrototype()->end()->info('Scopes that every request to the access token handler must carry')->end()
+                ->booleanNode('require_dpop')->defaultFalse()->info('Refuse every access token that is not DPoP-bound')->end()
+                ->scalarNode('public_origin')->defaultNull()->info('The public origin of your API, such as https://api.example.com, when the application sits behind a proxy. The address in a DPoP proof is compared with this origin and the request path')->end()
+                ->scalarNode('resource_metadata')->defaultNull()->info('The address where your API serves its protected resource metadata (RFC 9728), such as https://api.example.com/.well-known/oauth-protected-resource. The failure handler writes it into every 401 challenge as resource_metadata')->end()
+                ->scalarNode('key_cache')->defaultValue('cache.app')->info('Service id of a PSR-6 cache pool that keeps the organization\'s signing keys and the used DPoP proofs between requests; used when the service exists, null turns it off')->end()
                 ->booleanNode('permission_voter')->defaultTrue()->info('Register the voter that asks LumoAuth about permission attributes such as documents.edit')->end()
                 ->scalarNode('client_id')->defaultValue('%env(default::LUMOAUTH_CLIENT_ID)%')->info('Client ID of a confidential application whose allowed scopes include poppy:verify')->end()
                 ->scalarNode('client_secret')->defaultValue('%env(default::LUMOAUTH_CLIENT_SECRET)%')->info('Client secret of that application')->end()
@@ -101,7 +111,8 @@ final class LumoAuthBundle extends AbstractBundle
                     return;
                 }
                 $container->getDefinition(LumoAuthAccessTokenHandler::class)
-                    ->setArgument('$keyStore', new Definition(Psr6KeySetStore::class, [new Reference($id)]));
+                    ->setArgument('$keyStore', new Definition(Psr6KeySetStore::class, [new Reference($id)]))
+                    ->setArgument('$replayCache', new Definition(Psr6ReplayCache::class, [new Reference($id)]));
             }
         });
     }
@@ -129,17 +140,30 @@ final class LumoAuthBundle extends AbstractBundle
             ->arg('$lumo', service(LumoAuth::class))
             ->arg('$identifierClaim', $config['user_identifier_claim'])
             ->arg('$audience', $config['audience'])
-            ->arg('$requestStack', service('request_stack')->nullOnInvalid());
-        // The key store is added by KeySetStorePass when the cache pool exists.
+            ->arg('$requestStack', service('request_stack')->nullOnInvalid())
+            ->arg('$requiredScopes', $config['required_scopes'])
+            ->arg('$requireDpop', $config['require_dpop'])
+            ->arg('$publicOrigin', $config['public_origin'])
+            ->arg('$resourceMetadata', $config['resource_metadata']);
+        // The key store and the replay cache are added by the compiler pass when the cache pool exists.
         $container->parameters()->set('lumoauth.key_cache', $config['key_cache']);
-        $services->set(LumoAuthUserProvider::class);
-        $services->set(LumoAuthEntryPoint::class);
+        $services->set(LumoAuthUserProvider::class)
+            ->arg('$requestStack', service('request_stack')->nullOnInvalid());
+        $services->set(LumoAuthEntryPoint::class)
+            ->arg('$resourceMetadata', $config['resource_metadata']);
+        $services->set(LumoAuthAccessTokenExtractor::class);
+        $services->set(LumoAuthAuthenticationFailureHandler::class)
+            ->arg('$handler', service(LumoAuthAccessTokenHandler::class));
         if ($config['permission_voter']) {
             $services->set(LumoAuthPermissionVoter::class)
                 ->arg('$lumo', service(LumoAuth::class))
                 ->arg('$identifierClaim', $config['user_identifier_claim'])
                 ->arg('$logger', service('logger')->nullOnInvalid())
+                ->arg('$requestStack', service('request_stack')->nullOnInvalid())
                 ->tag('security.voter');
+            // A denial without a decision of LumoAuth is answered with 503 or 502, not 403.
+            $services->set(LumoAuthUpstreamFailureListener::class)
+                ->tag('kernel.event_listener', ['event' => 'kernel.exception', 'method' => 'onKernelException', 'priority' => LumoAuthUpstreamFailureListener::PRIORITY]);
         }
 
         // Personal Agent Protocol: #[RequirePoppySession] on a controller or an action.
