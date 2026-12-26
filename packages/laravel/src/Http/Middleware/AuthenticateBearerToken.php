@@ -11,6 +11,7 @@ use LumoAuth\Error\LumoAuthConfigError;
 use LumoAuth\Error\LumoAuthError;
 use LumoAuth\Error\LumoAuthTokenError;
 use LumoAuth\Laravel\Auth\LumoAuthUser;
+use LumoAuth\Laravel\Http\VerifiedRequest;
 use LumoAuth\Resource\AccessTokenCheck;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\HttpFoundation\JsonResponse;
@@ -38,7 +39,11 @@ use Symfony\Component\HttpFoundation\Response;
  *   `lumoauth.auth:`): 403 with `error="insufficient_scope"` and the scope list.
  * - The keys cannot be read: 503 `temporarily_unavailable`, and the cause is logged.
  * - Otherwise `$request->user()` is a LumoAuthUser (also on the `lumoauth` guard),
- *   built from the verified claims of the token.
+ *   built from the verified claims of the token. `$request->user('admin')` stays the
+ *   user of the guard `admin`.
+ *
+ * The middleware may run on a group and again on a route of the group, as above: the
+ * token and its DPoP proof are checked once per request, and the scopes each time.
  *
  * Nothing redirects to a login page, and Laravel's exception handler is not involved.
  */
@@ -56,7 +61,7 @@ final class AuthenticateBearerToken
     {
         $authorization = $request->headers->get('Authorization');
         try {
-            $claims = $this->check->authenticate($request->getMethod(), $request->fullUrl(), $authorization, $request->headers->get('DPoP'));
+            $claims = VerifiedRequest::claims($this->check, $request);
         } catch (LumoAuthConfigError $e) {
             throw $e;
         } catch (LumoAuthError $e) {
@@ -79,7 +84,8 @@ final class AuthenticateBearerToken
 
         [, $token] = AccessTokenCheck::credential($authorization);
         $user = new LumoAuthUser($claims, $token);
-        $request->setUserResolver(static fn () => $user);
+        // Another guard has its own user: `$request->user('admin')` is never the caller of this token.
+        $request->setUserResolver(fn (?string $guard = null): mixed => $guard === null || $guard === 'lumoauth' ? $user : $this->auth?->guard($guard)->user());
         if ($this->auth !== null) {
             $guard = $this->auth->guard('lumoauth');
             if (method_exists($guard, 'setUser')) {

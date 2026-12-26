@@ -170,6 +170,11 @@ checks these things:
   clock, and its `jti` must have 16 to 512 characters. The middleware accepts each
   proof once. It keeps the used proofs in Laravel's cache, so every worker refuses a
   proof that another worker has seen.
+- A token that is bound to something other than a DPoP key, such as a client certificate,
+  is refused.
+
+You can put the middleware on a group and again on a route of the group, as in the example.
+It checks the token and the proof once for each request, and the scopes each time.
 
 The middleware never asks the UserInfo endpoint whether a token is valid. A token is not
 checked for revocation before it expires. Call `$lumo->auth->introspect()` where that
@@ -190,7 +195,9 @@ failed, and it never contains the token. The cause goes to the log at debug leve
 List several scopes with commas. `required_scopes` in `config/lumoauth.php` lists the
 scopes that every route requires. Scopes compare exactly.
 
-**The user.** `LumoAuthUser` is built from the verified claims of the token and from
+**The user.** `$request->user()` and `$request->user('lumoauth')` return the user of the
+token. With the name of another guard, such as `$request->user('admin')`, you get the user
+of that guard. `LumoAuthUser` is built from the verified claims of the token and from
 nothing else:
 
 ```php

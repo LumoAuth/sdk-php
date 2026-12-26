@@ -7,6 +7,7 @@ namespace LumoAuth\Symfony\Security;
 use LumoAuth\Verify\AccessTokenClaims;
 use Symfony\Component\HttpFoundation\RequestStack;
 use Symfony\Component\Security\Core\Exception\UnsupportedUserException;
+use Symfony\Component\Security\Core\Exception\UserNotFoundException;
 use Symfony\Component\Security\Core\User\UserInterface;
 use Symfony\Component\Security\Core\User\UserProviderInterface;
 
@@ -41,10 +42,24 @@ final class LumoAuthUserProvider implements UserProviderInterface
         return new LumoAuthUser($identifier, $attributes, token: is_string($token) && $verified instanceof AccessTokenClaims ? $token : null);
     }
 
+    /**
+     * The user of a session, until the access token expires.
+     *
+     * @throws UserNotFoundException when the access token has expired: Symfony then signs the user out
+     */
     public function refreshUser(UserInterface $user): UserInterface
     {
         if (!$user instanceof LumoAuthUser) {
             throw new UnsupportedUserException(sprintf('Instances of "%s" are not supported.', $user::class));
+        }
+
+        $exp = $user->getClaims()['exp'] ?? null;
+        if ((is_int($exp) || is_float($exp)) && time() >= $exp) {
+            // Only a firewall that is not stateless comes here: its session must not outlive the token.
+            $e = new UserNotFoundException('The access token of this user has expired.');
+            $e->setUserIdentifier($user->getUserIdentifier());
+
+            throw $e;
         }
 
         return $user;

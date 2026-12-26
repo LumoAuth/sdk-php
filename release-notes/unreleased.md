@@ -137,7 +137,8 @@ The next release is a major version. Each change has one migration line.
   Before: a discovered Symfony client followed a redirect, and the `X-API-Key` header went
   with it.
   Now: configure the address that answers without a redirect. A PSR-18 client that you pass
-  yourself must not follow redirects.
+  yourself must not follow redirects, unless it is a Symfony or Guzzle client: the SDK
+  sends its requests through these without redirects.
 - **`new LumoAuthAgent()` without a credential does not throw.** It loads the stored
   enrollment of the machine. Without one, the first call that needs a token throws
   `LumoAuthConfigError`.
@@ -173,6 +174,68 @@ The next release is a major version. Each change has one migration line.
   client secret, key or token, and `serialize($agent)` throws `LogicException`.
   Before: `print_r($agent)` printed the client secret.
   Now: no change is needed, unless a test compared the printed form.
+- **The Symfony permission voter asks only about a LumoAuth user ID.** It reads the `sub`
+  claim of a `LumoAuthUser`. For a user of another class it denies the permission and does
+  not ask LumoAuth.
+  Before: the voter sent the user identifier of any Symfony user as the LumoAuth user ID.
+  Now: when your application has its own user class, set `lumoauth.subject_resolver` to a
+  service that implements `LumoAuthSubjectResolverInterface`.
+- **An empty credential or subject is an error.** An API key, a client secret, a private
+  key, a token, a `userId` or an `onBehalfOf` that is an empty string throws
+  `LumoAuthValidationError`. The same is true for a token provider that returns an empty
+  string.
+  Before: the SDK used the default instead, for example the organization API key or the
+  owner of the credential.
+  Now: leave the argument out, or pass `null`, to get the default. An empty environment
+  variable, and an empty `api_key` or `client_secret` in Symfony and Laravel, still count
+  as unset.
+- **A credential with a line break or a character outside ASCII is refused.** The client
+  throws `LumoAuthConfigError`, and the message does not show the value.
+  Before: the HTTP client threw an error that could show the value.
+  Now: remove the character, for example with `trim(file_get_contents($file))`.
+- **A network error holds no secret.** The message of `LumoAuthNetworkError` names the
+  method, the origin and the route, such as `/approvals/{token}/status`, and leaves the
+  query out. `getPrevious()` returns a `RuntimeException` with the class name and the
+  cleaned message of the HTTP client's exception.
+  Before: the message contained the full URL, and `getPrevious()` returned the exception of
+  the HTTP client with the request and its credential headers.
+  Now: read the reason in the message. Do not test the class of `getPrevious()`.
+- **The secret members of an answer object are read through `__get()`.** This is the token,
+  grant, assertion, code or `raw` member of `ApprovalResult`, `TransactionToken`,
+  `WorkloadGrant`, `IdentityAssertion`, `UserAuthorization`, `DeviceAuthorization`,
+  `BackchannelAuthorization`, `PushedAuthorizationRequest` and `DpopRequest`.
+  Before: `var_export()`, `json_encode()`, `dump()` and reflection showed these members.
+  Now: `$result->token` works as before, and `serialize()` keeps the value for a session. To
+  put a value into JSON, name the member in your own array.
+- **A path value that is `.` or `..` is an error.** An ID with this value throws
+  `LumoAuthValidationError`, which names the parameter.
+  Before: the request could go to another address of the API.
+  Now: no change is needed for IDs from LumoAuth.
+- **A token with another binding is refused.** The verifiers and the bearer check refuse a
+  token whose `cnf` claim has no `jkt`, with the code `TOKEN_UNSUPPORTED_BINDING`.
+  Before: such a token was accepted as a bearer token.
+  Now: issue DPoP-bound tokens or bearer tokens for an API that uses the SDK.
+- **The files of an enrollment must be private.** The directory needs mode `0700` and the
+  JSON file mode `0600`, and both must belong to the user that runs the agent.
+  Before: only the key file was checked.
+  Now: run the `chmod` command that the error message shows.
+- **A Symfony session with a LumoAuth user ends with the access token.**
+  `LumoAuthUserProvider::refreshUser()` throws `UserNotFoundException` after `exp`.
+  Before: the user stayed signed in for as long as the session.
+  Now: use `stateless: true` for an API, or send the user through sign-in again.
+- **The discovered HTTP client has a time limit.** A request ends after 30 seconds. An
+  answer may have 32 MiB, and a discovery document or key set 1 MiB.
+  Before: there was no limit of the SDK.
+  Now: pass your own `httpClient` when a request needs more time.
+- **The signing keys are kept for at most 10 minutes.** When LumoAuth cannot be reached,
+  the last keys are used until they are one hour old. An RSA key must have 2048 to 8192
+  bits.
+  Before: a longer lifetime was accepted, and an expired key set was never used.
+  Now: no change is needed. A longer lifetime that you pass counts as 10 minutes.
+- **Objects that hold a credential cannot be serialized.** `serialize()` of `LumoAuth`,
+  `HttpClient`, `ClientAuth`, `SigningKey` or `Signer` throws `LogicException`.
+  Before: the text contained the credential.
+  Now: create the client in each process from its configuration.
 
 ## Approvals
 
@@ -207,8 +270,26 @@ The next release is a major version. Each change has one migration line.
   SDK sends one request and never repeats it.
 - A status result has `maxUses`, `usesRemaining` and `redeemableUntil`.
 
+## The generated client
+
+- **`$lumo->apiClient(AdminUsersApi::class)`** returns an API object of the generated
+  client with the base URL and the credential of this client. It follows no redirect.
+  Use it in place of `new AdminUsersApi(null, $lumo->api())`, which follows redirects with
+  earlier versions of `lumoauth/api-client`.
+- **`api()` reads the token provider at every call** and returns a new object. Before, a
+  worker that served several users kept the token of the first user. Create a new API
+  object for each request.
+
 ## Bearer tokens in Symfony and Laravel
 
+- **`lumoauth.auth` on a group and on a route.** Laravel accepts a DPoP request that passes
+  the middleware twice. Before, the second pass refused the proof as already used.
+- **`$request->user('admin')`** returns the user of the guard `admin` in a Laravel route
+  with `lumoauth.auth`. Before, it returned the user of the access token.
+- **Debug output holds no credential.** `var_dump()`, `dump()` and `dd()` of the client,
+  the agent, `ClientAuth`, a private key, the user and the answer objects show no secret and
+  no token. The methods that return an array, such as `exchangeCode()`, `tokenExchange()`
+  and `mcp->getToken()`, return the token answer as it is: do not dump or log that array.
 - **Scopes.** `required_scopes` lists the scopes that every request must carry. Laravel
   routes add their own with `lumoauth.auth:orders:write`. A missing scope gets 403 with
   `error="insufficient_scope"`.

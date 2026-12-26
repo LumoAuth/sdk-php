@@ -59,7 +59,7 @@ lumoauth:
 | `org_id` | `LUMOAUTH_ORG_ID` | Organization slug. Not needed with `custom_domain`. |
 | `custom_domain` | `LUMOAUTH_CUSTOM_DOMAIN` | The organization's own domain, such as `auth.acme.com`. It replaces `url`. See [Use a custom domain](#use-a-custom-domain). |
 | `api_key` | `LUMOAUTH_API_KEY` | Organization API key, sent as `X-API-Key` |
-| `http_client` | `null` | Service ID of a PSR-18 client. When it is `null`, the SDK finds one. |
+| `http_client` | `null` | Service ID of a PSR-18 client. When it is `null`, the SDK finds one. A Symfony or Guzzle client follows no redirect for the SDK, whatever its options say. |
 | `user_identifier_claim` | `sub` | The claim of the access token that becomes the user identifier in Symfony |
 | `audience` | `LUMOAUTH_AUDIENCE` | The Resource URI of your API, such as `https://api.example.com`. The access token handler needs it, and accepts only a token whose `aud` contains it. See [Accept bearer tokens from LumoAuth](#accept-bearer-tokens-from-lumoauth). |
 | `required_scopes` | `[]` | Scopes that every request to the access token handler must carry |
@@ -68,6 +68,7 @@ lumoauth:
 | `resource_metadata` | `null` | The address where your API serves its protected resource metadata (RFC 9728). Every 401 of `LumoAuthEntryPoint` and `LumoAuthAuthenticationFailureHandler` then names it. |
 | `key_cache` | `cache.app` | The PSR-6 pool that keeps the organization's signing keys and the used DPoP proofs between requests. Used when the service exists; `null` turns it off. |
 | `permission_voter` | `true` | Registers `LumoAuthPermissionVoter` |
+| `subject_resolver` | `null` | Service ID of a `LumoAuthSubjectResolverInterface`. It gives the voter the LumoAuth user ID of a user of your own application. See [Users of your own application](#users-of-your-own-application). |
 | `client_id` | `LUMOAUTH_CLIENT_ID` | Client ID of a confidential application whose allowed scopes include `poppy:verify` |
 | `client_secret` | `LUMOAUTH_CLIENT_SECRET` | Client secret of that application |
 | `poppy.public_origin` | `LUMOAUTH_POPPY_PUBLIC_ORIGIN` | The address that personal agents call, such as `https://shop.example.com`. `#[RequirePoppySession]` needs it. |
@@ -118,18 +119,25 @@ final class DocumentController
 ```
 
 The configured client uses the organization API key. A permission check with that key is
-about the user who created the key. To check a signed-in user, pass the user's LumoAuth
-user ID as `userId:`. With the default `user_identifier_claim` of `sub`, that ID is the
-Symfony user identifier:
+about the user who created the key. To check the user of a LumoAuth access token, pass the
+`sub` claim as `userId:`:
 
 ```php
-$lumo->permissions->check('document.edit', userId: $this->getUser()->getUserIdentifier());
+use LumoAuth\Symfony\Security\LumoAuthUser;
+use Symfony\Component\Security\Http\Attribute\CurrentUser;
+
+public function edit(#[CurrentUser] LumoAuthUser $user): Response
+{
+    $allowed = $this->lumo->permissions->check('document.edit', userId: $user->getClaims()['sub']);
+    // …
+}
 ```
 
+Never pass `getUserIdentifier()` of another user class. It is a name or an email address
+of your application, and not a LumoAuth user ID.
+
 The API key needs the `authz:check` scope for this. Without it, LumoAuth answers 403
-`INSUFFICIENT_PERMISSIONS`. If you set `user_identifier_claim` to another claim, such as
-`email`, the identifier is no longer a LumoAuth user ID. In that case, call LumoAuth with
-the user's own access token instead:
+`INSUFFICIENT_PERMISSIONS`. You can also call LumoAuth with the user's own access token:
 
 ```php
 $asUser = new LumoAuth(orgId: 'acme-corp', tokenProvider: fn () => $accessToken);
@@ -202,6 +210,8 @@ these things:
   clock, and its `jti` must have 16 to 512 characters. The handler accepts each proof
   once. It keeps the used proofs in `cache.app`, so every PHP process refuses a proof
   that another process has seen.
+- A token that is bound to something other than a DPoP key, such as a client certificate,
+  is refused.
 
 The handler never asks the UserInfo endpoint whether a token is valid. A token is not
 checked for revocation before it expires. Call `$lumo->auth->introspect()` where that
@@ -239,6 +249,9 @@ $user->token();                  // the raw token, for calls that your API makes
 `dump()`, `var_dump()` and serialization. Your own provider works too: it loads the user
 by the identifier, and the badge carries the verified claims as attributes.
 
+In a firewall with a session, the user is valid until the access token expires. At the
+next request after that, Symfony signs the user out. Use `stateless: true` for an API.
+
 **More options** in `config/packages/lumoauth.yaml`:
 
 ```yaml
@@ -273,6 +286,36 @@ the key needs the `authz:check` scope. It grants only when LumoAuth answers with
 `allowed` as the boolean `true`. It abstains on roles, on other attributes and on checks
 with a subject. Set `permission_voter: false` to leave it out.
 
+The person is the `sub` claim of the `LumoAuthUser`, also when `user_identifier_claim`
+names another claim.
+
+<a id="users-of-your-own-application"></a>
+**Users of your own application.** A user of another class, for example from your
+database, has no LumoAuth user ID. The voter then denies the permission, does not ask
+LumoAuth, and writes a notice to the log. When your application stores the LumoAuth user
+ID of its users, write a service that returns it:
+
+```php
+use LumoAuth\Symfony\Security\LumoAuthSubjectResolverInterface;
+use Symfony\Component\Security\Core\User\UserInterface;
+
+final class LumoAuthSubject implements LumoAuthSubjectResolverInterface
+{
+    public function subjectOf(UserInterface $user): ?string
+    {
+        return $user instanceof User ? $user->getLumoAuthSub() : null;
+    }
+}
+```
+
+```yaml
+lumoauth:
+    subject_resolver: App\Security\LumoAuthSubject
+```
+
+Return the `sub` that you stored when the user signed in with LumoAuth, and `null` for a
+user without one. Do not return a user name, an email address or an ID of your database.
+
 Every vote is one request to LumoAuth. The voter keeps no answer, so a permission that
 was revoked stops working at the next check.
 
@@ -284,7 +327,7 @@ request, and `LumoAuthUpstreamFailureListener` answers the denial of a guarded r
 | What happened at LumoAuth | Answer to the caller |
 |---|---|
 | The person holds the permission | The request continues |
-| The person lacks the permission, or LumoAuth does not know the person | 403 |
+| The person lacks the permission, LumoAuth does not know the person, or the user has no LumoAuth user ID | 403 |
 | No connection, a timeout, a status 5xx or 429 | 503 `temporarily_unavailable`, with `Retry-After` when LumoAuth sent a 429 with a whole number of seconds |
 | LumoAuth refused the API key or the request, or its answer could not be read | 502 `server_error` |
 

@@ -22,8 +22,10 @@ use Symfony\Component\Security\Core\Authorization\Voter\Voter;
  * case, at least one dot, such as `documents.edit`) and no subject; it abstains on
  * anything else (roles, your own voters' attributes, checks with a subject). It asks
  * LumoAuth, with the configured API key, whether the signed-in person holds the
- * permission: the key needs the `authz:check` scope. The person is the `sub` of a
- * LumoAuthUser, or the user identifier when `user_identifier_claim` is `sub`.
+ * permission: the key needs the `authz:check` scope. The person is the `sub` claim of a
+ * LumoAuthUser. For any other user of the application the service of
+ * `lumoauth.subject_resolver` names the LumoAuth user ID. A user without one gets "no",
+ * and LumoAuth is not asked: a local user name is never sent as a LumoAuth user ID.
  *
  * Every vote is a request to LumoAuth. The voter keeps no answer, so a permission
  * that was revoked stops working at the next check.
@@ -43,11 +45,13 @@ final class LumoAuthPermissionVoter extends Voter
 
     private const SLUG = '/^[a-z0-9][a-z0-9_-]*(\.[a-z0-9_*-]+)+$/';
 
+    /** @param string $identifierClaim not used any more; the voter reads the `sub` claim whatever the identifier is */
     public function __construct(
         private readonly LumoAuth $lumo,
-        private readonly string $identifierClaim = 'sub',
+        string $identifierClaim = 'sub',
         private readonly ?LoggerInterface $logger = null,
         private readonly ?RequestStack $requestStack = null,
+        private readonly ?LumoAuthSubjectResolverInterface $subjectResolver = null,
     ) {
     }
 
@@ -59,12 +63,14 @@ final class LumoAuthPermissionVoter extends Voter
     protected function voteOnAttribute(string $attribute, mixed $subject, TokenInterface $token, ?Vote $vote = null): bool
     {
         $user = $token->getUser();
-        if ($user instanceof LumoAuthUser) {
-            $sub = $user->getSub();
-        } elseif ($user !== null && $this->identifierClaim === 'sub') {
-            $sub = $user->getUserIdentifier();
-        } else {
-            // The user identifier is not the LumoAuth user ID: nothing to ask about.
+        if ($user === null) {
+            return false;
+        }
+        $sub = $user instanceof LumoAuthUser ? ($user->getClaims()['sub'] ?? null) : $this->subjectResolver?->subjectOf($user);
+        if (!is_string($sub) || trim($sub) === '') {
+            $this->logger?->notice('The user of the class {class} has no LumoAuth user ID, so the permission {permission} was not checked and is not granted. Set lumoauth.subject_resolver.', ['class' => $user::class, 'permission' => $attribute]);
+            $vote?->addReason('The user has no LumoAuth user ID.');
+
             return false;
         }
         try {

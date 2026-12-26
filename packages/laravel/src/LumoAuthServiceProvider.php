@@ -15,6 +15,7 @@ use LumoAuth\Laravel\Console\CheckCommand;
 use LumoAuth\Laravel\Http\Middleware\AuthenticateBearerToken;
 use LumoAuth\Laravel\Http\Middleware\RequirePermission;
 use LumoAuth\Laravel\Http\Middleware\RequirePoppySession;
+use LumoAuth\Laravel\Http\VerifiedRequest;
 use LumoAuth\LumoAuth;
 use LumoAuth\Resource\AccessTokenCheck;
 use LumoAuth\Verify\Psr16KeySetStore;
@@ -30,11 +31,12 @@ final class LumoAuthServiceProvider extends ServiceProvider
             $config = $app['config']->get('lumoauth', []);
 
             return new LumoAuth(
-                apiKey: $config['api_key'] ?? null,
+                // `LUMOAUTH_API_KEY=` in .env is an empty text, and means that no key is set. The secret is the same.
+                apiKey: ($config['api_key'] ?? null) === '' ? null : $config['api_key'] ?? null,
                 baseUrl: $config['url'] ?? null,
                 orgId: $config['org_id'] ?? null,
                 clientId: $config['client_id'] ?? null,
-                clientSecret: $config['client_secret'] ?? null,
+                clientSecret: ($config['client_secret'] ?? null) === '' ? null : $config['client_secret'] ?? null,
                 customDomain: $config['custom_domain'] ?? null,
             );
         });
@@ -83,15 +85,14 @@ final class LumoAuthServiceProvider extends ServiceProvider
         // RFC 6750 WWW-Authenticate header.
         $this->callAfterResolving('auth', static function ($auth, $app): void {
             $auth->viaRequest('lumoauth', static function (Request $request) use ($app): ?LumoAuthUser {
-                $authorization = $request->headers->get('Authorization');
-                [, $token] = AccessTokenCheck::credential($authorization);
+                [, $token] = AccessTokenCheck::credential($request->headers->get('Authorization'));
                 if ($token === null) {
                     return null;
                 }
                 // A missing audience is a configuration error: it is thrown, not read as "no user".
                 $check = $app->make(AccessTokenCheck::class);
                 try {
-                    return new LumoAuthUser($check->authenticate($request->getMethod(), $request->fullUrl(), $authorization, $request->headers->get('DPoP')), $token);
+                    return new LumoAuthUser(VerifiedRequest::claims($check, $request), $token);
                 } catch (LumoAuthConfigError $e) {
                     throw $e;
                 } catch (LumoAuthError $e) {

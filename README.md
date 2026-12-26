@@ -256,7 +256,7 @@ Every constructor argument is optional. A missing value is read from the environ
 | `apiKey` | `LUMOAUTH_API_KEY` | none | Organization API key, sent as `X-API-Key` |
 | `baseUrl` | `LUMOAUTH_URL` | `https://app.lumoauth.dev` | LumoAuth URL for your region |
 | `orgId` | `LUMOAUTH_ORG_ID` | none | Organization slug. Calls inside an organization throw `LumoAuthConfigError` without it, unless `customDomain` is set. |
-| `tokenProvider` | none | none | A callable with no arguments that returns a bearer token or `null`. It runs before every request. |
+| `tokenProvider` | none | none | A callable with no arguments that returns a bearer token or `null`. It runs before every request. An empty string throws `LumoAuthValidationError`. |
 | `clientId` | `LUMOAUTH_CLIENT_ID` | none | Client ID of a confidential application. Only the `poppy` namespace uses it. |
 | `clientSecret` | `LUMOAUTH_CLIENT_SECRET` | none | Client secret of that application |
 | `customDomain` | `LUMOAUTH_CUSTOM_DOMAIN` | none | The organization's own domain, such as `auth.acme.com`. It replaces `baseUrl`, and `orgId` is not needed. See [Use a custom domain](#use-a-custom-domain). |
@@ -299,11 +299,23 @@ of the base URL, or of the custom domain. The address of a request is a path tha
 with `/`, or a full `http://` or `https://` URL. Any other text throws
 `LumoAuthValidationError` before a request is made. A full URL of another origin needs
 `auth: false`, and the request then carries nothing of the client. The SDK follows no
-redirect: a 3xx answer throws `LumoAuthApiError`. When you pass your own PSR-18 client,
-use one that follows no redirect. A client that follows a redirect to another host can
-send the `X-API-Key` header and the request body to that host. The SDK sets up the
-Symfony client that it discovers so that it follows none, and the PSR-18 method of Guzzle
-follows none.
+redirect: a 3xx answer throws `LumoAuthApiError`. This is also true for a Symfony client
+(`Psr18Client` or `HttplugClient`) and a Guzzle client that you pass as `httpClient`. The
+SDK works with a copy of your Symfony client, and your own object keeps its settings.
+When you pass another PSR-18 client, use one that follows no redirect, because PSR-18 has
+no option for it. A client that follows a redirect to another host can send the
+`X-API-Key` header and the request body to that host.
+
+**Values that you pass.** Leave an argument out, or pass `null`, to get the default. An
+empty API key, client secret, private key, token or subject is an error: it throws
+`LumoAuthValidationError`, and the SDK never puts another credential in its place. An empty environment variable still
+counts as unset. A credential with a line break or a character outside ASCII throws
+`LumoAuthConfigError`, and the message does not show the value.
+
+**Limits of one request.** The HTTP client that the SDK discovers ends a request after 30
+seconds, including the time to read the answer. Set the timeout yourself on a client that
+you pass. An answer may have 32 MiB, and a discovery document or a key set 1 MiB. A longer
+answer throws `LumoAuthNetworkError`.
 
 ## Guides
 
@@ -720,7 +732,11 @@ not used before. A proof is accepted when its `iat` is at most 60 seconds old an
 most 60 seconds ahead of the clock. `proofMaxAge:` raises the allowed age up to 300
 seconds, and a higher value throws `LumoAuthConfigError`. The `jti` must be a string of
 16 to 512 characters, and a used `jti` is remembered for the allowed age and 60 seconds
-more.
+more. A token whose `cnf` claim names no `jkt` is bound in a way that the SDK cannot
+check, such as a client certificate. It is refused with `TOKEN_UNSUPPORTED_BINDING`.
+
+The keys are read again after 10 minutes. When LumoAuth cannot be reached, the verifier
+uses the last keys until they are one hour old. An RSA key must have 2048 to 8192 bits.
 
 ```php
 use LumoAuth\Error\LumoAuthTokenError;
@@ -742,8 +758,8 @@ $claims->authorizationDetails();           // RFC 9396 details that the token gr
 ```
 
 `$e->errorCode` says why a token was refused: `TOKEN_EXPIRED`, `TOKEN_WRONG_AUDIENCE`,
-`TOKEN_WRONG_ISSUER`, `TOKEN_BAD_SIGNATURE`, `TOKEN_TEST_TOKEN`, `DPOP_REQUIRED`,
-`DPOP_REPLAYED`, … `TOKEN_KEYS_UNAVAILABLE` means that the keys could not be read (answer
+`TOKEN_WRONG_ISSUER`, `TOKEN_BAD_SIGNATURE`, `TOKEN_TEST_TOKEN`,
+`TOKEN_UNSUPPORTED_BINDING`, `DPOP_REQUIRED`, `DPOP_REPLAYED`, … `TOKEN_KEYS_UNAVAILABLE` means that the keys could not be read (answer
 503, not 401). Pass `requireDpop: true` for a resource that accepts only bound tokens.
 Under PHP-FPM every request builds its verifier anew, so pass a key store that outlives
 the request: `keyStore: new Psr16KeySetStore($cache)` (any PSR-16 cache) or
@@ -1674,8 +1690,8 @@ Four things to know:
   agent is not named for it, and `invalid_scope` for a scope that is not listed. Both
   throw `LumoAuthApiError` with that `errorCode`.
 - The SDK sends the grant to the token endpoint only. It does not follow a redirect: a
-  redirect answer throws `LumoAuthApiError`. When you pass your own PSR-18 client, use
-  one that does not follow redirects either.
+  redirect answer throws `LumoAuthApiError`. [Configuration](#configuration) says what
+  this means for a PSR-18 client that you pass.
 
 On a plain client the same calls are
 `$lumo->auth->requestWorkloadGrant($subjectToken, $audience)`, which takes the agent's
@@ -2092,20 +2108,29 @@ goes only to the origin of its base URL or custom domain. For a request to anoth
 server, pass `auth: false` and set the `Authorization` header of that server yourself.
 [Configuration](#configuration) describes the rule.
 
-For the full REST API, install the generated client and pass it the configuration from
-`api()`. The configuration carries the base URL and the client's credential. The
-generated client calls the platform address, and its paths carry `/orgs/{orgId}`. A
-client with a custom domain therefore throws `LumoAuthConfigError` from `api()`. Create a
-second client without `customDomain` for the generated client: the platform address of
-an organization keeps working next to its custom domain.
+For the full REST API, install the generated client and create its API classes with
+`apiClient()`. The object has the base URL and the credential of the client, and it
+follows no redirect. The generated client calls the platform address, and its paths carry
+`/orgs/{orgId}`. A client with a custom domain therefore throws `LumoAuthConfigError` from
+`apiClient()` and `api()`. Create a second client without `customDomain` for the generated
+client: the platform address of an organization keeps working next to its custom domain.
 
 ```bash
 composer require lumoauth/api-client
 ```
 
 ```php
-$users = new \LumoAuth\ApiClient\Api\AdminUsersApi(null, $lumo->api());
+$users = $lumo->apiClient(\LumoAuth\ApiClient\Api\AdminUsersApi::class);
 ```
+
+The object keeps the credential of the moment when you create it. In a worker that serves
+several users, create a new object for each request. The second argument takes more Guzzle
+options, such as `['timeout' => 10]`.
+
+`api()` returns only the configuration object of the generated client, for an API class
+that you create yourself: `new AdminUsersApi(null, $lumo->api())`. Earlier versions of
+`lumoauth/api-client` follow redirects when you create the class in this way. Update the
+package, or use `apiClient()`, which follows none with every version.
 
 ## Errors
 
@@ -2321,7 +2346,7 @@ message that starts with "Delegation chain too deep".
 `PoppyResponse` relays a rejection: `send()`, `toPsrResponse($responseFactory,
 $streamFactory)`, `relayHeaders()`, `content()` and `contentType()`.
 
-**`LumoAuth`**: `http()`, `api()`, `issuer()`, the read-only properties `baseUrl`, `orgId`
+**`LumoAuth`**: `http()`, `apiClient($class, $guzzle = [])`, `api()`, `issuer()`, the read-only properties `baseUrl`, `orgId`
 and `customDomain`, and the constants `DEFAULT_BASE_URL` and `VERSION`.
 
 **`LumoAuthAgent`**: the static `enroll(capabilities: …, name:, hostLabel:, host:,
@@ -2399,6 +2424,10 @@ $resource, $requireDpop, $replayCache, $clockSkew, $keyStore, $proofMaxAge)`, `v
 | Every request from a personal agent is rejected with `invalid_session`, and the description names the URL (`htu`) | The public origin is not the address that the personal agent calls | Set the public origin to that address, including a base path |
 | `LumoAuthConfigError` from the first call of `new LumoAuthAgent()` | The agent has no credential and no stored enrollment for this organization and profile | Run `LumoAuthAgent::enroll()` once from the command line, or set one credential of the agent |
 | `LumoAuthConfigError` that names a key file and `chmod 600` | Another user owns the key file of the enrollment, or other users can read it | Run the agent as the user that enrolled, and give the file mode `0600` |
+| `LumoAuthConfigError` that says that the store of the enrollment is open to other users | Other users can read or change the directory or the JSON file of the enrollment | Run the `chmod` command of the message. Enroll again when another user may have used the files. |
+| `LumoAuthConfigError` about a line break or a character outside ASCII in a credential | The value was read from a file that ends with a line break, or it was copied with other characters | Remove the character, for example with `trim()` |
+| `LumoAuthValidationError` that says that a value is empty | Your code passed an empty API key, client secret, private key, token or subject | Pass the value, or leave the argument out |
+| `LumoAuthTokenError` `TOKEN_UNSUPPORTED_BINDING` | The token is bound to a client certificate or to another key that the SDK cannot check | Issue DPoP-bound tokens or bearer tokens for this API |
 | `LumoAuthConfigError` from `accessToken()`, `getMcpToken()` or a token exchange of an agent | The agent uses an API key, which is never sent in place of an access token | Give the agent a private key or a client secret, or enroll it |
 | `LumoAuthValidationError` about the address of a request | The address is not a path with a leading `/` or a full URL, or it names another server while the request carries the credential | Pass a path, or pass `auth: false` for the other server |
 | `LumoAuthRateLimitError` | Too many requests | Wait `retryAfter` seconds and retry |

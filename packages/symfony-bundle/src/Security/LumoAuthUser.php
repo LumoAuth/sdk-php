@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace LumoAuth\Symfony\Security;
 
 use LumoAuth\Resource\AccessTokenPrincipal;
+use LumoAuth\Secret;
 use Symfony\Component\Security\Core\User\UserInterface;
 
 /**
@@ -27,7 +28,7 @@ final class LumoAuthUser implements UserInterface
     /** @var list<string> */
     private array $roles;
     private string $identifier;
-    private ?string $token;
+    private ?Secret $token;
 
     /**
      * @param array<string, mixed> $claims the verified claims of the token
@@ -39,7 +40,7 @@ final class LumoAuthUser implements UserInterface
         $this->identifier = $identifier;
         $this->claims = $claims;
         $this->roles = $roles;
-        $this->token = $token;
+        $this->token = Secret::of($token);
     }
 
     public function getUserIdentifier(): string
@@ -64,7 +65,7 @@ final class LumoAuthUser implements UserInterface
     /** The raw access token, for calls that the API makes as the caller. Never log it. */
     public function token(): ?string
     {
-        return $this->token;
+        return $this->token?->reveal();
     }
 
     /** The Symfony roles. The `roles` claim of the token is tokenRoles(). */

@@ -6,6 +6,7 @@ namespace LumoAuth\Laravel\Auth;
 
 use Illuminate\Contracts\Auth\Authenticatable;
 use LumoAuth\Resource\AccessTokenPrincipal;
+use LumoAuth\Secret;
 use LumoAuth\Verify\AccessTokenClaims;
 
 /**
@@ -27,7 +28,7 @@ final class LumoAuthUser implements Authenticatable
 
     /** @var array<string, mixed> */
     private array $claims;
-    private ?string $token;
+    private ?Secret $token;
 
     /**
      * @param AccessTokenClaims|array<string, mixed> $claims the verified claims of the token; `sub` is required
@@ -36,7 +37,7 @@ final class LumoAuthUser implements Authenticatable
     public function __construct(AccessTokenClaims|array $claims, #[\SensitiveParameter] ?string $token = null)
     {
         $this->claims = $claims instanceof AccessTokenClaims ? $claims->claims : $claims;
-        $this->token = $token;
+        $this->token = Secret::of($token);
         if (!is_string($this->claims['sub'] ?? null) || $this->claims['sub'] === '') {
             throw new \InvalidArgumentException('A LumoAuth user needs the sub claim.');
         }
@@ -57,7 +58,7 @@ final class LumoAuthUser implements Authenticatable
     /** The raw access token, for calls that the API makes as the caller. Never log it. */
     public function token(): ?string
     {
-        return $this->token;
+        return $this->token?->reveal();
     }
 
     /** `lumoauth_sub` is the `sub` claim; any other key is a claim. */
