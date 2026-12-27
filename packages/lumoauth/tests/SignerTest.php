@@ -65,6 +65,25 @@ final class SignerTest extends TestCase
         self::assertSame(self::VECTOR['public_jwk_x'], $signer->publicJwk()['x']);
     }
 
+    public function testAQueryStringIsCovered(): void
+    {
+        $input = 'sig1=("@method" "@authority" "@path" "@query" "signature-key" "content-digest" "content-type" "authorization");created=1750000000;nonce="AAECAwQFBgcICQoLDA0ODw"';
+        $signature = 'sig1=:fXZ6oOaqTCxuq9AEQHRXpEdxX8MYdvKkT68rBVLs444xbsaR4SsomYDV4rDynDzZLdkmUB2l2-AAzL-52gqJDA:';
+        $url = self::VECTOR['url'] . '?limit=10&q=a%20b';
+        if (ContractFiles::dir() !== null) {
+            $v = ContractFiles::load('vectors/aauth-rfc9421.json')['with_query'];
+            self::assertSame([$v['url'], $v['signature_input'], $v['signature']], [$url, $input, $signature]);
+        }
+        $signer = new Signer(self::VECTOR['private_key_pem']);
+        $headers = $signer->sign('POST', $url, self::VECTOR['body'], agentToken: self::VECTOR['agent_token'], created: self::VECTOR['created'], nonce: self::VECTOR['nonce']);
+        self::assertSame($input, $headers['Signature-Input']);
+        self::assertSame($signature, $headers['Signature']);
+
+        // An empty query is no query.
+        $headers = $signer->sign('POST', self::VECTOR['url'] . '?', self::VECTOR['body'], created: self::VECTOR['created'], nonce: self::VECTOR['nonce']);
+        self::assertSame(self::VECTOR['signature'], $headers['Signature']);
+    }
+
     public function testSeedAndPemAreInterchangeableAndGeneratedKeysRoundTrip(): void
     {
         $seed = hex2bin('000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f');

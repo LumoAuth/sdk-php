@@ -24,8 +24,12 @@ use LumoAuth\Routes;
 final class Approvals
 {
     private const IMPACTS = ['low', 'medium', 'high', 'critical'];
-    /** Seconds that require() and requestAndWait() wait when the caller names no time. */
-    public const DEFAULT_TIMEOUT = 90.0;
+    /**
+     * Seconds that wait(), require() and requestAndWait() wait when the caller names no
+     * time: a request without $expiresIn stays open for 120 seconds, and 5 seconds more
+     * let the SDK read an answer of the last second.
+     */
+    public const DEFAULT_TIMEOUT = 125.0;
     /** The most characters of the name of `call`: LumoAuth's limit for `authorization_details.type`. */
     public const MAX_CALL_NAME_CHARACTERS = 128;
 
@@ -147,7 +151,7 @@ final class Approvals
      *
      * @return array<string, mixed> the last status (`status` stays `pending` on timeout)
      */
-    public function wait(#[\SensitiveParameter] string $token, float $pollIntervalS = 1.5, float $timeoutS = 90.0): array
+    public function wait(#[\SensitiveParameter] string $token, float $pollIntervalS = 1.5, float $timeoutS = self::DEFAULT_TIMEOUT): array
     {
         if ($token === '') {
             throw new LumoAuthValidationError('The approval token is empty.');
@@ -185,8 +189,8 @@ final class Approvals
      *
      * Without $onBehalfOf the request goes to the agent's owner. $authorizationDetails,
      * $expiresIn and the members of the answer are those of create(). The wait lasts
-     * $timeoutS seconds: 90 by default, or $expiresIn and 5 seconds more when you give
-     * $expiresIn. $onCreated is called once with the answer of the create step, before
+     * $timeoutS seconds: 125 by default, or $expiresIn (at least 60) and 5 seconds more when
+     * you give $expiresIn. $onCreated is called once with the answer of the create step, before
      * the wait: use it to show `approval_url` to the person.
      *
      * $call binds the approval to one exact call. Pass the name and the arguments of
@@ -215,7 +219,7 @@ final class Approvals
      */
     public function require(string $taskId, string $reason, ?string $onBehalfOf = null, string $impact = 'medium', ?array $meta = null, float $pollIntervalS = 1.5, ?float $timeoutS = null, ?array $authorizationDetails = null, ?int $expiresIn = null, ?callable $onCreated = null, ?array $call = null, bool $redeem = true): ApprovalResult
     {
-        $timeoutS ??= $expiresIn !== null ? $expiresIn + 5.0 : self::DEFAULT_TIMEOUT;
+        $timeoutS ??= self::defaultTimeout($expiresIn);
         [$authorizationDetails, $digest] = self::bindCall($authorizationDetails, $call);
 
         return $this->http->traced(function () use ($taskId, $reason, $onBehalfOf, $impact, $meta, $pollIntervalS, $timeoutS, $authorizationDetails, $expiresIn, $onCreated, $digest, $redeem): ApprovalResult {
@@ -270,7 +274,7 @@ final class Approvals
      */
     public function requestAndWait(string $taskId, string $reason, ?string $onBehalfOf = null, string $impact = 'medium', ?array $meta = null, float $pollIntervalS = 1.5, ?float $timeoutS = null, ?array $authorizationDetails = null, ?int $expiresIn = null, ?callable $onCreated = null, ?array $call = null): ApprovalResult
     {
-        $timeoutS ??= $expiresIn !== null ? $expiresIn + 5.0 : self::DEFAULT_TIMEOUT;
+        $timeoutS ??= self::defaultTimeout($expiresIn);
         [$authorizationDetails, $digest] = self::bindCall($authorizationDetails, $call);
 
         return $this->http->traced(function () use ($taskId, $reason, $onBehalfOf, $impact, $meta, $pollIntervalS, $timeoutS, $authorizationDetails, $expiresIn, $onCreated, $digest): ApprovalResult {
@@ -342,6 +346,12 @@ final class Approvals
         }
 
         return ApprovalRedemption::fromArray($answer);
+    }
+
+    /** LumoAuth raises an $expiresIn below 60 to 60, so the wait does too. */
+    private static function defaultTimeout(?int $expiresIn): float
+    {
+        return $expiresIn !== null ? max($expiresIn, 60) + 5.0 : self::DEFAULT_TIMEOUT;
     }
 
     /**

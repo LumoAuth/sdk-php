@@ -53,7 +53,15 @@ final class Jit
         return $this->http->call(Routes::JIT_COMPLETE_TASK, ['taskId' => $taskId]);
     }
 
-    /** @return array<string, mixed> */
+    /**
+     * Run the risk evaluation of a task now. This is a reviewer call: it needs a user access
+     * token with the `jit:approve` scope, never an agent credential. LumoAuth suspends the
+     * task when a risk rule applies, and answers `action`: `continue`, `suspended` or `none`.
+     * The call does not close the task (completeTask() does), and LumoAuth does not read
+     * $result and $notes.
+     *
+     * @return array<string, mixed>
+     */
     public function evaluateTask(string $taskId, string $result = 'completed', ?string $notes = null): array
     {
         $body = ['result' => $result];

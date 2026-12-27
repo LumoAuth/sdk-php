@@ -447,6 +447,15 @@ final class ApprovalRequireTest extends TestCase
         self::assertSame(300, json_decode((string) $this->fake->requests[0]->getBody(), true)['expires_in']);
     }
 
+    public function testTheDefaultWaitOutlastsARequestWithoutExpiresIn(): void
+    {
+        // Polls after 60 and 120 seconds: the prompt is open for 120, so the third poll reads the end.
+        $lumo = $this->lumo(secondsPerSleep: 60.0);
+        $this->fake->queue(201, ['approval_token' => 'tok', 'status' => 'pending'])
+            ->queue(200, ['status' => 'pending'])->queue(200, ['status' => 'pending'])->queue(200, ['status' => 'expired']);
+        self::assertSame('expired', $lumo->approvals->requestAndWait('t', 'r')->status);
+    }
+
     public function testRedeemCases(): void
     {
         foreach ($this->vector()['redeem_cases'] as $case) {

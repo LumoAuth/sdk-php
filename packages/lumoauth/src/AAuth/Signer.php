@@ -14,7 +14,8 @@ use LumoAuth\Secret;
  * (sdk-contract/vectors/aauth-rfc9421.json).
  *
  * Covered components, in order: @method @authority @path signature-key
- * content-digest content-type authorization. `@signature-params` carries
+ * content-digest content-type authorization, plus @query after @path if and only if
+ * the URL has a query string. `@signature-params` carries
  * only `created` and `nonce`. Content-Digest uses standard base64 (the
  * server base64-decodes it); the signature is base64url without padding.
  */
@@ -95,6 +96,7 @@ final class Signer
         }
         $authority = $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '');
         $path = ($parts['path'] ?? '') !== '' ? $parts['path'] : '/';
+        $query = ($parts['query'] ?? '') !== '' ? '?' . $parts['query'] : '';
         $created ??= time();
         $nonce ??= self::base64url(random_bytes(16)); // ≥ 12 bytes of entropy
         $digest = self::contentDigest($body);
@@ -103,13 +105,19 @@ final class Signer
             '@method' => strtoupper($method),
             '@authority' => $authority,
             '@path' => $path,
+            '@query' => $query,
             'signature-key' => $signatureKey,
             'content-digest' => $digest,
             'content-type' => $contentType,
             'authorization' => $authorization,
         ];
-        $params = self::signatureParams($created, $nonce);
-        $base = self::signatureBase($values, $params);
+        $components = self::COVERED;
+        if ($query !== '') {
+            // @query is covered if and only if the target URI has a query string.
+            array_splice($components, 3, 0, ['@query']);
+        }
+        $params = self::signatureParams($created, $nonce, $components);
+        $base = self::signatureBase($values, $params, $components);
         $signature = sodium_crypto_sign_detached($base, $this->secretKey->reveal());
 
         $headers = [
@@ -125,19 +133,26 @@ final class Signer
         return $headers;
     }
 
-    /** The `(…);created=…;nonce="…"` parameter string shared by Signature-Input and the base. */
-    public static function signatureParams(int $created, string $nonce): string
+    /**
+     * The `(…);created=…;nonce="…"` parameter string shared by Signature-Input and the base.
+     *
+     * @param list<string> $components the covered components, in order
+     */
+    public static function signatureParams(int $created, string $nonce, array $components = self::COVERED): string
     {
-        $list = implode(' ', array_map(static fn (string $c): string => '"' . $c . '"', self::COVERED));
+        $list = implode(' ', array_map(static fn (string $c): string => '"' . $c . '"', $components));
 
         return '(' . $list . ');created=' . $created . ';nonce="' . $nonce . '"';
     }
 
-    /** @param array<string, string> $values component values keyed by component name */
-    public static function signatureBase(array $values, string $params): string
+    /**
+     * @param array<string, string> $values component values keyed by component name
+     * @param list<string> $components the covered components, in order
+     */
+    public static function signatureBase(array $values, string $params, array $components = self::COVERED): string
     {
         $lines = [];
-        foreach (self::COVERED as $component) {
+        foreach ($components as $component) {
             $lines[] = '"' . $component . '": ' . ($values[$component] ?? '');
         }
         $lines[] = '"@signature-params": ' . $params;

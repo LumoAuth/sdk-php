@@ -3,6 +3,21 @@
 These changes are in the repository and not yet in a published version. They move
 into the notes of the next release.
 
+## Changes since version 3.0.0
+
+The sections after this one are part of version 3.0.0.
+
+- **Approvals: the default wait lasts longer than the request stays open.** This holds for `require()`, `requestAndWait()` and `wait()`. The wait is
+  now the `expires_in` of the request plus 5 seconds, and 125 seconds without one. Without
+  `expires_in` it was 90 seconds, so an approval in the last 30 seconds of a default request was never read. A time
+  that you set yourself does not change.
+- **`AAuth\Signer` covers the query string.** The signature of a request whose URL has a query left out
+  `@query`, and a server that follows the AAuth profile refused it. The signature of a URL without
+  a query is the same as before.
+- **JIT, documentation:** the calls that list pending requests and evaluate a task are calls of a
+  reviewer. LumoAuth answers `401` to the credential of an agent. The evaluation does not close
+  the task, and LumoAuth does not read `result` and `notes`.
+
 ## Breaking changes
 
 The next release is a major version. Each change has one migration line.

@@ -1172,7 +1172,6 @@ $approval = $agent->approvals->require(
     reason: 'Wire $4,500 to vendor INV-7741',
     onBehalfOf: 'ada@acme.com',
     impact: 'high',              // low, medium (default), high or critical
-    timeoutS: 120,
 );
 
 sendWire();   // runs only after the person approved
@@ -1194,7 +1193,8 @@ denial or a timeout:
 
 `require()` sends the request and then polls the status. It polls every `pollIntervalS`
 seconds, which is 1.5 by default. It stops when the person answers or when `timeoutS`
-seconds pass, which is 90 by default. The `ApprovalResult` has `status`, `token`,
+seconds pass. The default is 125, or `expiresIn` plus 5 when you pass `expiresIn`: the wait
+is a little longer than the request stays open. The `ApprovalResult` has `status`, `token`,
 `taskId`, `impact`, `reason`, `respondedAt` and `approvedBy`. `approvedBy` is the LumoAuth
 user ID of the person who approved, as a string. The two approval errors carry the last
 result as `$e->approval`.
@@ -1418,10 +1418,9 @@ $agent->jit->completeTask($task['task_id']);
 The second argument of `request()` is one RFC 9396 authorization details object, and it
 needs a `type`. Low-risk requests are approved at once. High-risk requests stay `pending`
 until a person approves them. A request status is `pending`, `approved`, `denied`,
-`expired`, `used` or `revoked`. `evaluateTask($taskId, 'completed', $notes)`
-records the outcome of a task. People who review JIT requests use `pending()`, which
-needs a browser session or a user access token with `jit:approve`. It returns the list of
-pending requests. A portal test token is
+`expired`, `used` or `revoked`. People who review JIT requests use `pending()`, which returns
+the list of pending requests, and `evaluateTask($taskId)`, which runs the risk evaluation of a
+task now and does not close it. Both need a user access token with `jit:approve`. A portal test token is
 not accepted on the JIT calls.
 
 **Redeem a grant before the action.** The code that is about to run the action asks
@@ -2280,7 +2279,7 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `requestAndWait(…, $call = null)` | The same arguments without `$redeem`. Returns the `ApprovalResult` of any final answer and never redeems; read `isApproved()` and call `redeem()` before you act. |
 | `create($taskId, $reason, $onBehalfOf = null, $impact = 'medium', $meta = null, $authorizationDetails = null, $expiresIn = null)` | Sends an approval request; `approval_token` is `null` when `status` is `email_fallback_sent` |
 | `status($token)` | The current status |
-| `wait($token, $pollIntervalS = 1.5, $timeoutS = 90.0)` | Polls until the status is not `pending` |
+| `wait($token, $pollIntervalS = 1.5, $timeoutS = 125.0)` | Polls until the status is not `pending` |
 | `redeem($token, $callSha256 = null, $amount = null, $currency = null, $call = null)` | Uses one approved request for one call. Returns an `ApprovalRedemption`, and throws when the approval is not redeemed. |
 
 **`$lumo->jit`** (org)
@@ -2292,7 +2291,7 @@ Each namespace is a read-only property of `LumoAuth`. "Org" means that the clien
 | `status($requestId)`, `token($requestId)` | The request status; the JIT token | agent credential |
 | `redeem($token = null, $grantId = null, $callSha256 = null, $amount = null, $currency = null, $call = null)` | Counts one use of a grant before the action. Returns a `JitRedemption`, and throws when the use is not counted | the JIT token, or an agent credential with `$grantId` |
 | `completeTask($taskId)` | Ends the task and revokes its tokens | agent credential |
-| `evaluateTask($taskId, $result, $notes)` | Records the task outcome | agent credential |
+| `evaluateTask($taskId)` | Runs the risk evaluation of a task now, and does not close it | user token with `jit:approve` |
 | `pending()` | Requests that still need a reviewer's decision | user token with `jit:approve` |
 
 **`$lumo->auth`**

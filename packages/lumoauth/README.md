@@ -266,7 +266,7 @@ if ($agent->isAllowed('wires:send')) {
 ```
 
 `isAllowed()` is true only when LumoAuth answered with `allowed` as the boolean `true`.
-`approvals->require()` polls until the person answers or 90 seconds pass, and it returns
+`approvals->require()` polls until the person answers or the request expires, and it returns
 only for an approval. Before it returns it redeems one use of the approval, and
 `$result->redemption` holds LumoAuth's answer. Pass `call:` with the name and the
 arguments of the tool call, and the approval is good for that call only. A denial throws
