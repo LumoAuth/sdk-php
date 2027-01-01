@@ -11,6 +11,11 @@ The LumoAuth bundle for Symfony 6.4, 7 and 8. It does three things:
 The bundle builds on the core SDK, [`lumoauth/lumoauth`](../lumoauth/README.md). That
 package documents the namespaces, credentials, scopes and errors.
 
+**Support level: maintained.** The bundle and the core SDK keep the whole API of the shared
+SDK contract, and they get security fixes. New agent features arrive first in the
+[JS/TS](https://github.com/lumoauth/sdk-js) and [Python](https://github.com/lumoauth/sdk-python)
+SDKs, which have full support. New helper features arrive here later, or on request.
+
 ## Install
 
 ```bash

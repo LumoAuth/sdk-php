@@ -20,6 +20,11 @@ All of the LumoAuth SDKs are built against one shared contract
 classes and the same environment variables. Their AAuth signatures are also identical
 byte for byte.
 
+**Support level: maintained.** The three packages keep the whole API of that contract, and
+they get security fixes. New agent features arrive first in the [JS/TS](../sdk-js) and
+[Python](../sdk-python) SDKs, which have full support. New helper features arrive here
+later, or on request.
+
 ## Contents
 
 - [Requirements](#requirements)

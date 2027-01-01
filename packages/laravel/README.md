@@ -11,6 +11,11 @@ The LumoAuth package for Laravel 12 and 13. It adds four things:
 The package builds on the core SDK, [`lumoauth/lumoauth`](../lumoauth/README.md). That
 package documents the namespaces, credentials, scopes and errors.
 
+**Support level: maintained.** The package and the core SDK keep the whole API of the shared
+SDK contract, and they get security fixes. New agent features arrive first in the
+[JS/TS](https://github.com/lumoauth/sdk-js) and [Python](https://github.com/lumoauth/sdk-python)
+SDKs, which have full support. New helper features arrive here later, or on request.
+
 Laravel 12 needs PHP 8.2 or later, and Laravel 13 needs PHP 8.3 or later. The package does
 not support Laravel 11 and earlier: they get no security fixes any more, and Composer refuses
 to install versions with known security advisories.

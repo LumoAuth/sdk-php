@@ -17,6 +17,8 @@ The sections after this one are part of version 3.0.0.
 - **JIT, documentation:** the calls that list pending requests and evaluate a task are calls of a
   reviewer. LumoAuth answers `401` to the credential of an agent. The evaluation does not close
   the task, and LumoAuth does not read `result` and `notes`.
+- **`LICENSE` files.** The repository and each of the three packages now hold the text of the MIT
+  License, the license that each `composer.json` names. The license did not change.
 
 ## Breaking changes
 
